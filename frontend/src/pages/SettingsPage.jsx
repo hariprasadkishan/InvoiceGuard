@@ -1,6 +1,10 @@
+import { getApiBaseUrl } from '../api/client'
+import { useInvoices } from '../context/InvoiceContext'
 import { StatusMarker } from '../components/StatusMarker'
 
 export function SettingsPage() {
+  const { health, backendOnline, refresh, loading } = useInvoices()
+
   return (
     <>
       <header className="flex flex-wrap items-end justify-between gap-gutter-md pb-gutter-md border-b border-light-outline-variant">
@@ -9,23 +13,41 @@ export function SettingsPage() {
             Settings
           </h1>
           <p className="font-body text-body-md text-light-on-surface-variant text-pretty">
-            Workspace configuration and verification pipeline status.
+            Backend connection and verification pipeline status.
           </p>
         </div>
+        <button
+          type="button"
+          onClick={refresh}
+          disabled={loading}
+          className="px-gutter-md py-gutter-xs rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-sm text-light-on-surface hover:bg-light-surface-container disabled:opacity-50"
+        >
+          {loading ? 'Checking…' : 'Check connection'}
+        </button>
       </header>
 
       <section className="rounded-md bg-light-surface-container-highest border border-light-outline-variant divide-y divide-light-outline-variant">
         <div className="p-gutter-lg flex flex-wrap items-center justify-between gap-gutter-md">
           <div>
             <h2 className="font-title text-title-md text-light-on-surface">
-              Extraction &amp; verification backend
+              FastAPI backend connection
             </h2>
             <p className="font-body text-body-md text-light-on-surface-variant">
-              Planned stack: FastAPI, Gemini, PyMuPDF, and SQLite. Currently running on local mock
-              data.
+              API URL: {getApiBaseUrl()}
+              {health ? ` · v${health.version} · ${health.tables_count} SQLite tables` : ''}
             </p>
           </div>
-          <StatusMarker tone="warning" label="Mock data mode" compact />
+          <StatusMarker
+            tone={backendOnline ? 'verified' : backendOnline === false ? 'error' : 'pending'}
+            label={
+              backendOnline
+                ? 'Connected'
+                : backendOnline === false
+                  ? 'Unavailable'
+                  : 'Checking'
+            }
+            compact
+          />
         </div>
 
         <div className="p-gutter-lg flex flex-wrap items-center justify-between gap-gutter-md">
@@ -34,20 +56,23 @@ export function SettingsPage() {
               Document upload constraints
             </h2>
             <p className="font-body text-body-md text-light-on-surface-variant">
-              Supported formats: PDF, PNG, JPG. Maximum file size: 20 MB per document.
+              Supported formats: PDF, PNG, JPG, JPEG. Magic-byte checked. Maximum size: 20 MB.
             </p>
           </div>
-          <StatusMarker tone="verified" label="Configured" compact />
+          <StatusMarker tone="verified" label="Enforced" compact />
         </div>
 
         <div className="p-gutter-lg flex flex-wrap items-center justify-between gap-gutter-md">
           <div>
-            <h2 className="font-title text-title-md text-light-on-surface">Design system</h2>
+            <h2 className="font-title text-title-md text-light-on-surface">
+              Gemini AI extraction
+            </h2>
             <p className="font-body text-body-md text-light-on-surface-variant">
-              Swiss Editorial Enterprise palette with DM Sans and tabular-nums alignment.
+              Triggered manually from Upload or Invoice Review. Configure GEMINI_API_KEY in
+              backend/.env to run live extractions.
             </p>
           </div>
-          <StatusMarker tone="verified" label="Active" compact />
+          <StatusMarker tone="warning" label="Server-configured" compact />
         </div>
       </section>
     </>

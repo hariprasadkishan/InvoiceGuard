@@ -1,165 +1,305 @@
-import { useMemo, useState } from 'react'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useEffect, useMemo, useState } from 'react'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ChevronLeft, ChevronRight, Download, Minus, Plus, RotateCw } from 'lucide-react'
+import {
+  extractInvoice,
+  getInvoice,
+  getInvoiceFileUrl,
+  getInvoicePageUrl,
+  updateInvoice,
+  verifyInvoice,
+} from '../api/client'
 import { useInvoices } from '../context/InvoiceContext'
-import { InvoiceDocumentSheet } from '../components/InvoiceDocumentSheet'
 import { StatusMarker } from '../components/StatusMarker'
-import { formatCurrency } from '../data/mockInvoices'
+import {
+  displayInvoiceNumber,
+  effectiveHeaderValue,
+  formatDateTime,
+} from '../utils/invoiceDisplay'
 
 const FIELD_BADGE_MAP = {
+  extracted: { label: 'Extracted', tone: 'verified' },
   verified: { label: 'Verified', tone: 'verified' },
-  uncertain: { label: 'Needs review', tone: 'warning' },
+  uncertain: { label: 'Uncertain', tone: 'warning' },
+  missing: { label: 'Missing', tone: 'error' },
+  unreadable: { label: 'Unreadable', tone: 'error' },
   corrected: { label: 'Corrected', tone: 'corrected' },
 }
 
-function buildInitialDraft(invoice) {
+function buildDraftFromInvoice(invoice) {
+  const str = (v) => (v === null || v === undefined ? '' : String(v))
   return {
-    vendorName: invoice.vendorName,
-    vendorAddress: invoice.vendorAddress,
-    vendorTaxId: invoice.vendorTaxId,
-    invoiceNumber: invoice.id,
-    poNumber: invoice.poNumber,
-    invoiceDate: invoice.invoiceDateFull || invoice.invoiceDate,
-    dueDate: invoice.dueDateFull || invoice.dueDate,
-    subtotal: formatCurrency(invoice.subtotal),
-    tax: formatCurrency(invoice.tax),
-    total: formatCurrency(invoice.total),
-    lineItems: invoice.lineItems.map((item) => ({ ...item })),
-    fieldStatuses: {
-      vendorName: 'verified',
-      vendorAddress: 'verified',
-      vendorTaxId: 'verified',
-      invoiceNumber: 'verified',
-      poNumber: invoice.status === 'needs_review' ? 'uncertain' : 'verified',
-      invoiceDate: 'verified',
-      dueDate: 'verified',
-      subtotal: 'verified',
-      tax: 'verified',
-      total: 'verified',
-      ...(invoice.fieldStatuses || {}),
-    },
+    vendor_name: str(effectiveHeaderValue(invoice, 'vendor_name')),
+    vendor_address: str(effectiveHeaderValue(invoice, 'vendor_address')),
+    vendor_tax_id: str(effectiveHeaderValue(invoice, 'vendor_tax_id')),
+    invoice_number: str(effectiveHeaderValue(invoice, 'invoice_number')),
+    po_number: str(effectiveHeaderValue(invoice, 'po_number')),
+    invoice_date: str(effectiveHeaderValue(invoice, 'invoice_date')),
+    due_date: str(effectiveHeaderValue(invoice, 'due_date')),
+    currency: str(effectiveHeaderValue(invoice, 'currency')),
+    subtotal: str(effectiveHeaderValue(invoice, 'subtotal')),
+    tax: str(effectiveHeaderValue(invoice, 'tax')),
+    total: str(effectiveHeaderValue(invoice, 'total')),
+    line_items: (invoice.line_items || []).map((li) => ({
+      id: li.id,
+      description: str(li.description),
+      quantity: str(li.quantity),
+      unit_price: str(li.unit_price),
+      amount: str(li.amount),
+      field_status: li.field_status || 'extracted',
+      confidence: li.confidence,
+      was_edited: li.was_edited,
+      extracted_description: li.extracted_description,
+    })),
   }
 }
 
 export function ReviewPage() {
   const { id } = useParams()
   const navigate = useNavigate()
-  const { getInvoice, updateInvoice } = useInvoices()
-  const invoice = getInvoice(id)
+  const { refresh } = useInvoices()
+
+  const [invoice, setInvoice] = useState(null)
+  const [draft, setDraft] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
+  const [actionError, setActionError] = useState('')
+  const [feedback, setFeedback] = useState('')
+  const [busyAction, setBusyAction] = useState('') // '' | 'save' | 'verify' | 'extract'
 
   const [zoom, setZoom] = useState(100)
   const [rotation, setRotation] = useState(0)
-  const [pageIndex, setPageIndex] = useState(1)
-  const [draft, setDraft] = useState(() => buildInitialDraft(invoice))
-  const [feedback, setFeedback] = useState(
-    `Last auto-extracted ${invoice.lastExtracted} · ${
-      invoice.status === 'needs_review'
-        ? 'PO reference flagged for confirmation.'
-        : 'All extracted fields ready for inspection.'
-    }`,
-  )
-  const [syncedId, setSyncedId] = useState(invoice.id)
+  const [pageNum, setPageNum] = useState(1)
 
-  if (syncedId !== invoice.id) {
-    setSyncedId(invoice.id)
-    setDraft(buildInitialDraft(invoice))
-    setZoom(100)
-    setRotation(0)
-    setPageIndex(1)
-    setFeedback(
-      `Last auto-extracted ${invoice.lastExtracted} · ${
-        invoice.status === 'needs_review'
-          ? 'PO reference flagged for confirmation.'
-          : 'All extracted fields ready for inspection.'
-      }`,
-    )
-  }
-
-  const updateField = (key, value) => {
-    setDraft((prev) => ({
-      ...prev,
-      [key]: value,
-      fieldStatuses: {
-        ...prev.fieldStatuses,
-        [key]: 'corrected',
-      },
-    }))
-  }
-
-  const updateLineItem = (index, field, value) => {
-    setDraft((prev) => {
-      const nextItems = prev.lineItems.map((item, idx) =>
-        idx === index
-          ? {
-              ...item,
-              [field]: value,
-              status: 'corrected',
-              highlightField: field,
-            }
-          : item,
-      )
-      return { ...prev, lineItems: nextItems }
-    })
-  }
-
-  const summaryCounts = useMemo(() => {
-    const statuses = [
-      ...Object.values(draft.fieldStatuses),
-      ...draft.lineItems.map((li) => li.status || 'verified'),
-    ]
-    return {
-      verified: statuses.filter((s) => s === 'verified').length,
-      uncertain: statuses.filter((s) => s === 'uncertain').length,
-      corrected: statuses.filter((s) => s === 'corrected').length,
+  useEffect(() => {
+    let active = true
+    getInvoice(id)
+      .then((data) => {
+        if (!active) return
+        setInvoice(data)
+        setDraft(buildDraftFromInvoice(data))
+        setPageNum(1)
+        setLoadError('')
+      })
+      .catch((err) => {
+        if (!active) return
+        setLoadError(err?.message || `Unable to load invoice #${id}.`)
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
     }
-  }, [draft])
+  }, [id])
 
-  const parseMoney = (raw, fallback) => {
-    const num = Number(String(raw).replace(/[^0-9.-]/g, ''))
-    return Number.isFinite(num) ? num : fallback
+  const fieldStatusFor = (metaKey) => {
+    const meta = invoice?.field_statuses?.[metaKey]
+    if (meta && typeof meta === 'object' && meta.status) return meta
+    return { status: 'missing', confidence: null, uncertainty_reason: null, evidence: null }
   }
 
-  const persistChanges = () => {
-    updateInvoice(invoice.id, {
-      vendorName: draft.vendorName,
-      vendorAddress: draft.vendorAddress,
-      vendorTaxId: draft.vendorTaxId,
-      poNumber: draft.poNumber,
-      invoiceDateFull: draft.invoiceDate,
-      dueDateFull: draft.dueDate,
-      subtotal: parseMoney(draft.subtotal, invoice.subtotal),
-      tax: parseMoney(draft.tax, invoice.tax),
-      total: parseMoney(draft.total, invoice.total),
-      lineItems: draft.lineItems,
-      fieldStatuses: draft.fieldStatuses,
+  const headerSummary = useMemo(() => {
+    const keys = [
+      'vendor_name',
+      'vendor_address',
+      'vendor_tax_id',
+      'invoice_number',
+      'po_number',
+      'invoice_date',
+      'due_date',
+      'currency',
+      'subtotal',
+      'tax_total',
+      'grand_total',
+    ]
+    let ok = 0
+    let flagged = 0
+    let corrected = 0
+    keys.forEach((k) => {
+      const st = invoice?.field_statuses?.[k]?.status
+      if (st === 'corrected') corrected += 1
+      else if (st === 'uncertain' || st === 'missing' || st === 'unreadable') flagged += 1
+      else if (st === 'extracted' || st === 'verified') ok += 1
     })
+    return { ok, flagged, corrected }
+  }, [invoice])
+
+  const parseOptNumber = (raw) => {
+    const cleaned = String(raw ?? '').trim().replace(/[$,₹€£¥\s]/g, '')
+    if (!cleaned) return null
+    const num = Number(cleaned)
+    return Number.isFinite(num) ? num : NaN
   }
 
-  const handleSave = () => {
-    persistChanges()
-    setFeedback(`Changes saved to ${invoice.id}.`)
+  const buildCorrectionPayload = (reVerify) => {
+    const subtotalNum = parseOptNumber(draft.subtotal)
+    const taxNum = parseOptNumber(draft.tax)
+    const totalNum = parseOptNumber(draft.total)
+    if (Number.isNaN(subtotalNum) || Number.isNaN(taxNum) || Number.isNaN(totalNum)) {
+      throw new Error('Subtotal, tax, and total must be valid numbers.')
+    }
+
+    const linePatches = draft.line_items.map((li) => {
+      const q = parseOptNumber(li.quantity)
+      const u = parseOptNumber(li.unit_price)
+      const a = parseOptNumber(li.amount)
+      if (Number.isNaN(q) || Number.isNaN(u) || Number.isNaN(a)) {
+        throw new Error(`Line item '${li.description || li.id}' contains an invalid number.`)
+      }
+      return {
+        id: li.id,
+        description: li.description.trim() || null,
+        quantity: q,
+        unit_price: u,
+        amount: a,
+      }
+    })
+
+    return {
+      vendor_name: draft.vendor_name.trim() || null,
+      vendor_address: draft.vendor_address.trim() || null,
+      vendor_tax_id: draft.vendor_tax_id.trim() || null,
+      invoice_number: draft.invoice_number.trim() || null,
+      po_number: draft.po_number.trim() || null,
+      invoice_date: draft.invoice_date.trim() || null,
+      due_date: draft.due_date.trim() || null,
+      currency: draft.currency.trim() || null,
+      subtotal: subtotalNum,
+      tax: taxNum,
+      total: totalNum,
+      line_items: linePatches,
+      reviewer: 'clerk',
+      re_verify: reVerify,
+    }
   }
 
-  const handleRunVerification = () => {
-    persistChanges()
-    setFeedback(
-      `Verification checks re-run on ${invoice.id}: totals and vendor TIN checked against municipal registry.`,
+  const handleSaveChanges = async (reVerify = true) => {
+    if (busyAction || !invoice || !draft) return
+    setActionError('')
+    setFeedback('')
+    let payload
+    try {
+      payload = buildCorrectionPayload(reVerify)
+    } catch (err) {
+      setActionError(err.message)
+      return
+    }
+
+    setBusyAction('save')
+    try {
+      const updated = await updateInvoice(invoice.id, payload)
+      setInvoice(updated)
+      setDraft(buildDraftFromInvoice(updated))
+      await refresh()
+      setFeedback(
+        reVerify
+          ? `Corrections saved and verification re-run (${updated.verification_status}).`
+          : `Corrections saved to invoice #${updated.id}.`,
+      )
+    } catch (err) {
+      setActionError(err?.message || 'Failed to save corrections.')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const handleRunVerification = async () => {
+    if (busyAction || !invoice) return
+    setActionError('')
+    setFeedback('')
+    setBusyAction('verify')
+    try {
+      const report = await verifyInvoice(invoice.id)
+      const updated = await getInvoice(invoice.id)
+      setInvoice(updated)
+      setDraft(buildDraftFromInvoice(updated))
+      await refresh()
+      setFeedback(
+        `Verification completed: ${report.overall_status} (${report.checks_passed} passed, ${report.checks_failed} failed).`,
+      )
+    } catch (err) {
+      setActionError(err?.message || 'Failed to run verification.')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  const handleRunExtraction = async () => {
+    if (busyAction || !invoice) return
+    setActionError('')
+    setFeedback('')
+    setBusyAction('extract')
+    try {
+      const res = await extractInvoice(invoice.id)
+      const updated = await getInvoice(invoice.id)
+      setInvoice(updated)
+      setDraft(buildDraftFromInvoice(updated))
+      await refresh()
+      setFeedback(res.message)
+    } catch (err) {
+      setActionError(err?.message || 'Gemini extraction failed.')
+    } finally {
+      setBusyAction('')
+    }
+  }
+
+  if (loading) {
+    return (
+      <div className="rounded-md bg-light-surface-container-highest border border-light-outline-variant p-gutter-xl text-center font-body text-body-md text-light-on-surface-variant">
+        Loading invoice #{id}…
+      </div>
     )
   }
 
-  const handleSendForReview = () => {
-    persistChanges()
-    navigate(`/invoices/${invoice.id}/report`)
+  if (loadError || !invoice || !draft) {
+    return (
+      <div className="flex flex-col gap-gutter-md">
+        <div
+          role="alert"
+          className="border-l-2 border-light-error bg-light-error-container px-gutter-md py-gutter-md rounded-sm font-body text-body-md text-light-on-error-container"
+        >
+          {loadError || `Invoice #${id} could not be loaded.`}
+        </div>
+        <Link
+          to="/invoices"
+          className="font-label text-label-lg text-light-primary hover:underline"
+        >
+          Back to invoice records
+        </Link>
+      </div>
+    )
   }
 
-  const handleDownloadPreview = () => {
-    setFeedback(`Downloaded source metadata preview for ${invoice.filename} (demo mode).`)
+  const totalRenderedPages = (invoice.rendered_pages || []).length
+  const isPdf = invoice.mime_type === 'application/pdf'
+  const previewSrc =
+    isPdf && totalRenderedPages > 0
+      ? getInvoicePageUrl(invoice.id, Math.min(pageNum, totalRenderedPages))
+      : getInvoiceFileUrl(invoice.id)
+
+  const renderFieldHeader = (htmlId, label, metaKey) => {
+    const meta = fieldStatusFor(metaKey)
+    const badge = FIELD_BADGE_MAP[meta.status] || FIELD_BADGE_MAP.missing
+    const confLabel =
+      typeof meta.confidence === 'number' ? ` · ${Math.round(meta.confidence * 100)}%` : ''
+    return (
+      <div className="flex items-center justify-between gap-gutter-xs">
+        <label htmlFor={htmlId} className="font-label text-label-sm text-light-on-surface-variant">
+          {label}
+        </label>
+        <StatusMarker tone={badge.tone} label={`${badge.label}${confLabel}`} compact />
+      </div>
+    )
   }
 
-  const inputClassFor = (key) => {
-    const st = draft.fieldStatuses[key]
+  const inputClassFor = (metaKey) => {
+    const st = fieldStatusFor(metaKey).status
     if (st === 'uncertain') {
       return 'w-full rounded-md bg-warning-container border border-warning px-gutter-sm py-gutter-xs font-body text-body-md text-on-warning-container focus:border-light-primary'
+    }
+    if (st === 'missing' || st === 'unreadable') {
+      return 'w-full rounded-md bg-light-error-container/50 border border-light-error/50 px-gutter-sm py-gutter-xs font-body text-body-md text-light-on-surface focus:border-light-primary'
     }
     if (st === 'corrected') {
       return 'w-full rounded-md bg-light-surface-container-lowest border border-light-primary px-gutter-sm py-gutter-xs font-body text-body-md text-light-on-surface focus:border-light-primary'
@@ -167,63 +307,64 @@ export function ReviewPage() {
     return 'w-full rounded-md bg-light-surface-container-lowest border border-light-outline-variant px-gutter-sm py-gutter-xs font-body text-body-md text-light-on-surface focus:border-light-primary'
   }
 
-  const renderBadge = (status) => {
-    const meta = FIELD_BADGE_MAP[status] || FIELD_BADGE_MAP.verified
-    return <StatusMarker tone={meta.tone} label={meta.label} compact />
-  }
-
   return (
     <div className="flex flex-col gap-gutter-md flex-1">
-      {/* Workspace Header */}
       <header className="flex flex-wrap items-center justify-between gap-gutter-md pb-gutter-md border-b border-light-outline-variant">
         <div className="flex flex-wrap items-baseline gap-gutter-md">
           <h1 className="font-headline text-headline-lg text-light-on-surface text-balance">
             Invoice review
           </h1>
           <span className="px-gutter-sm py-gutter-xs rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-lg text-light-on-surface tabular-nums whitespace-nowrap">
-            {invoice.id}
+            {displayInvoiceNumber(invoice)}
           </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-gutter-lg">
           <div className="border-l-2 border-verified pl-gutter-sm flex flex-col">
             <span className="font-label text-label-sm text-verified whitespace-nowrap tabular-nums">
-              Verified · {summaryCounts.verified}
+              Extracted · {headerSummary.ok}
             </span>
             <span className="font-body text-label-sm text-light-on-surface-variant whitespace-nowrap">
-              Matched source document
+              Source fields captured
             </span>
           </div>
           <div className="border-l-2 border-warning pl-gutter-sm flex flex-col">
             <span className="font-label text-label-sm text-warning whitespace-nowrap tabular-nums">
-              Needs review · {summaryCounts.uncertain}
+              Needs attention · {headerSummary.flagged}
             </span>
             <span className="font-body text-label-sm text-light-on-surface-variant whitespace-nowrap">
-              Low OCR confidence on PO ref
+              Missing, uncertain, or unreadable
             </span>
           </div>
           <div className="border-l-2 border-light-primary pl-gutter-sm flex flex-col">
             <span className="font-label text-label-sm text-light-on-surface whitespace-nowrap tabular-nums">
-              Corrected · {summaryCounts.corrected}
+              Corrected · {headerSummary.corrected}
             </span>
             <span className="font-body text-label-sm text-light-on-surface-variant whitespace-nowrap">
-              Edited manually by clerk
+              Edited manually by reviewer
             </span>
           </div>
         </div>
       </header>
 
-      {/* Split-Screen Workspace */}
+      {actionError ? (
+        <div
+          role="alert"
+          className="border-l-2 border-light-error bg-light-error-container px-gutter-md py-gutter-sm rounded-sm font-body text-body-md text-light-on-error-container"
+        >
+          {actionError}
+        </div>
+      ) : null}
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-md flex-1 items-stretch min-w-0">
-        {/* LEFT PANEL: Original Invoice Document Preview */}
+        {/* LEFT PANEL: Original Uploaded Document / Rendered PDF Pages */}
         <section
           aria-label="Original invoice document preview"
           className="lg:col-span-6 rounded-md bg-light-surface-container-highest border border-light-outline-variant flex flex-col overflow-hidden min-w-0"
         >
-          {/* PDF Viewer Controls Bar */}
           <div className="px-gutter-md py-gutter-sm bg-light-surface-container-low border-b border-light-outline-variant flex items-center justify-between gap-gutter-sm flex-wrap">
             <span className="font-body text-label-sm text-light-on-surface truncate">
-              {invoice.filename}
+              {invoice.original_filename}
             </span>
 
             <div className="flex items-center gap-gutter-xs">
@@ -231,8 +372,8 @@ export function ReviewPage() {
                 <button
                   type="button"
                   aria-label="Zoom out"
-                  onClick={() => setZoom((z) => Math.max(80, z - 10))}
-                  className="w-6 h-6 rounded-sm text-light-on-surface hover:bg-light-surface-container flex items-center justify-center transition-colors duration-state-change ease-state-change"
+                  onClick={() => setZoom((z) => Math.max(60, z - 15))}
+                  className="w-6 h-6 rounded-sm text-light-on-surface hover:bg-light-surface-container flex items-center justify-center"
                 >
                   <Minus className="w-[13px] h-[13px]" strokeWidth={1.75} aria-hidden="true" />
                 </button>
@@ -242,8 +383,8 @@ export function ReviewPage() {
                 <button
                   type="button"
                   aria-label="Zoom in"
-                  onClick={() => setZoom((z) => Math.min(130, z + 10))}
-                  className="w-6 h-6 rounded-sm text-light-on-surface hover:bg-light-surface-container flex items-center justify-center transition-colors duration-state-change ease-state-change"
+                  onClick={() => setZoom((z) => Math.min(200, z + 15))}
+                  className="w-6 h-6 rounded-sm text-light-on-surface hover:bg-light-surface-container flex items-center justify-center"
                 >
                   <Plus className="w-[13px] h-[13px]" strokeWidth={1.75} aria-hidden="true" />
                 </button>
@@ -253,19 +394,21 @@ export function ReviewPage() {
                 <button
                   type="button"
                   aria-label="Previous page"
-                  onClick={() => setPageIndex(1)}
-                  className="w-6 h-6 rounded-sm text-light-on-surface-variant hover:bg-light-surface-container hover:text-light-on-surface flex items-center justify-center transition-colors duration-state-change ease-state-change"
+                  disabled={pageNum <= 1}
+                  onClick={() => setPageNum((p) => Math.max(1, p - 1))}
+                  className="w-6 h-6 rounded-sm text-light-on-surface-variant hover:bg-light-surface-container hover:text-light-on-surface disabled:opacity-40 flex items-center justify-center"
                 >
                   <ChevronLeft className="w-[13px] h-[13px]" strokeWidth={1.75} aria-hidden="true" />
                 </button>
                 <span className="font-body text-label-sm text-light-on-surface tabular-nums px-gutter-xs select-none">
-                  {pageIndex} / 1
+                  {pageNum} / {Math.max(1, totalRenderedPages || invoice.page_count || 1)}
                 </span>
                 <button
                   type="button"
                   aria-label="Next page"
-                  onClick={() => setPageIndex(1)}
-                  className="w-6 h-6 rounded-sm text-light-on-surface-variant hover:bg-light-surface-container hover:text-light-on-surface flex items-center justify-center transition-colors duration-state-change ease-state-change"
+                  disabled={pageNum >= Math.max(1, totalRenderedPages)}
+                  onClick={() => setPageNum((p) => Math.min(totalRenderedPages, p + 1))}
+                  className="w-6 h-6 rounded-sm text-light-on-surface-variant hover:bg-light-surface-container hover:text-light-on-surface disabled:opacity-40 flex items-center justify-center"
                 >
                   <ChevronRight className="w-[13px] h-[13px]" strokeWidth={1.75} aria-hidden="true" />
                 </button>
@@ -275,33 +418,56 @@ export function ReviewPage() {
                 type="button"
                 aria-label="Rotate document"
                 onClick={() => setRotation((r) => (r + 90) % 360)}
-                className="w-8 h-8 rounded-md bg-light-surface-container-highest border border-light-outline-variant text-light-on-surface hover:bg-light-surface-container flex items-center justify-center transition-colors duration-state-change ease-state-change"
+                className="w-8 h-8 rounded-md bg-light-surface-container-highest border border-light-outline-variant text-light-on-surface hover:bg-light-surface-container flex items-center justify-center"
               >
                 <RotateCw className="w-[14px] h-[14px]" strokeWidth={1.75} aria-hidden="true" />
               </button>
-              <button
-                type="button"
-                aria-label="Download original PDF"
-                onClick={handleDownloadPreview}
-                className="w-8 h-8 rounded-md bg-light-surface-container-highest border border-light-outline-variant text-light-on-surface hover:bg-light-surface-container flex items-center justify-center transition-colors duration-state-change ease-state-change"
+              <a
+                href={getInvoiceFileUrl(invoice.id)}
+                target="_blank"
+                rel="noreferrer"
+                aria-label="Open original document"
+                className="w-8 h-8 rounded-md bg-light-surface-container-highest border border-light-outline-variant text-light-on-surface hover:bg-light-surface-container flex items-center justify-center"
               >
                 <Download className="w-[14px] h-[14px]" strokeWidth={1.75} aria-hidden="true" />
-              </button>
+              </a>
             </div>
           </div>
 
-          {/* Recessed Document Canvas */}
-          <div className="flex-1 bg-light-surface-container-low p-gutter-md lg:p-gutter-lg flex items-start justify-center overflow-auto">
-            <InvoiceDocumentSheet invoice={invoice} zoom={zoom} rotation={rotation} />
+          <div className="flex-1 bg-light-surface-container-low p-gutter-md lg:p-gutter-lg flex items-start justify-center overflow-auto min-h-[420px]">
+            <img
+              src={previewSrc}
+              alt={`${invoice.original_filename} page ${pageNum}`}
+              style={{
+                width: `${zoom}%`,
+                transform: `rotate(${rotation}deg)`,
+              }}
+              className="max-w-none bg-light-surface-container-lowest border border-light-outline-variant rounded-sm document-sheet transition-transform duration-state-change ease-state-change origin-top"
+            />
           </div>
         </section>
 
-        {/* RIGHT PANEL: Extracted & Editable Invoice Data */}
+        {/* RIGHT PANEL: Editable Extracted Fields */}
         <section
           aria-label="Extracted invoice fields"
           className="lg:col-span-6 rounded-md bg-light-surface-container-highest border border-light-outline-variant p-gutter-lg flex flex-col gap-gutter-md min-w-0"
         >
-          {/* Section 1: Vendor Information */}
+          {invoice.processing_status === 'uploaded' ? (
+            <div className="border-l-2 border-warning bg-warning-container px-gutter-md py-gutter-sm rounded-sm flex flex-wrap items-center justify-between gap-gutter-sm">
+              <span className="font-body text-label-sm text-on-warning-container">
+                Document uploaded but not extracted yet. Run Gemini extraction to populate fields.
+              </span>
+              <button
+                type="button"
+                disabled={Boolean(busyAction)}
+                onClick={handleRunExtraction}
+                className="px-gutter-sm py-gutter-xs rounded-md bg-light-primary text-light-on-primary font-label text-label-sm disabled:opacity-50 whitespace-nowrap"
+              >
+                {busyAction === 'extract' ? 'Extracting…' : 'Run Gemini extraction'}
+              </button>
+            </div>
+          ) : null}
+
           <fieldset className="flex flex-col gap-gutter-sm">
             <legend className="font-title text-title-md text-light-on-surface pb-gutter-xs">
               Vendor information
@@ -309,59 +475,33 @@ export function ReviewPage() {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-gutter-sm">
               <div className="flex flex-col gap-gutter-xs sm:col-span-2">
-                <div className="flex items-center justify-between gap-gutter-xs">
-                  <label
-                    htmlFor="vendor-name"
-                    className="font-label text-label-sm text-light-on-surface-variant"
-                  >
-                    Vendor name
-                  </label>
-                  {renderBadge(draft.fieldStatuses.vendorName)}
-                </div>
+                {renderFieldHeader('vendor-name', 'Vendor name', 'vendor_name')}
                 <input
                   id="vendor-name"
                   type="text"
-                  value={draft.vendorName}
-                  onChange={(e) => updateField('vendorName', e.target.value)}
-                  className={inputClassFor('vendorName')}
+                  value={draft.vendor_name}
+                  onChange={(e) => setDraft((p) => ({ ...p, vendor_name: e.target.value }))}
+                  className={inputClassFor('vendor_name')}
                 />
               </div>
-
               <div className="flex flex-col gap-gutter-xs">
-                <div className="flex items-center justify-between gap-gutter-xs">
-                  <label
-                    htmlFor="vendor-address"
-                    className="font-label text-label-sm text-light-on-surface-variant"
-                  >
-                    Vendor address
-                  </label>
-                  {renderBadge(draft.fieldStatuses.vendorAddress)}
-                </div>
+                {renderFieldHeader('vendor-address', 'Vendor address', 'vendor_address')}
                 <input
                   id="vendor-address"
                   type="text"
-                  value={draft.vendorAddress}
-                  onChange={(e) => updateField('vendorAddress', e.target.value)}
-                  className={inputClassFor('vendorAddress')}
+                  value={draft.vendor_address}
+                  onChange={(e) => setDraft((p) => ({ ...p, vendor_address: e.target.value }))}
+                  className={inputClassFor('vendor_address')}
                 />
               </div>
-
               <div className="flex flex-col gap-gutter-xs">
-                <div className="flex items-center justify-between gap-gutter-xs">
-                  <label
-                    htmlFor="vendor-tax-id"
-                    className="font-label text-label-sm text-light-on-surface-variant whitespace-nowrap"
-                  >
-                    Tax ID (TIN)
-                  </label>
-                  {renderBadge(draft.fieldStatuses.vendorTaxId)}
-                </div>
+                {renderFieldHeader('vendor-tax-id', 'Tax ID (TIN)', 'vendor_tax_id')}
                 <input
                   id="vendor-tax-id"
                   type="text"
-                  value={draft.vendorTaxId}
-                  onChange={(e) => updateField('vendorTaxId', e.target.value)}
-                  className={`${inputClassFor('vendorTaxId')} tabular-nums`}
+                  value={draft.vendor_tax_id}
+                  onChange={(e) => setDraft((p) => ({ ...p, vendor_tax_id: e.target.value }))}
+                  className={`${inputClassFor('vendor_tax_id')} tabular-nums`}
                 />
               </div>
             </div>
@@ -369,7 +509,6 @@ export function ReviewPage() {
 
           <div className="border-t border-light-outline-variant" />
 
-          {/* Section 2: Invoice Details */}
           <fieldset className="flex flex-col gap-gutter-sm">
             <legend className="font-title text-title-md text-light-on-surface pb-gutter-xs">
               Invoice details
@@ -377,78 +516,53 @@ export function ReviewPage() {
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-gutter-sm items-end">
               <div className="flex flex-col gap-gutter-xs">
-                <div className="flex items-center justify-between gap-gutter-xs">
-                  <label
-                    htmlFor="invoice-number"
-                    className="font-label text-label-sm text-light-on-surface-variant"
-                  >
-                    Invoice number
-                  </label>
-                  {renderBadge(draft.fieldStatuses.invoiceNumber)}
-                </div>
+                {renderFieldHeader('invoice-number', 'Invoice number', 'invoice_number')}
                 <input
                   id="invoice-number"
                   type="text"
-                  value={draft.invoiceNumber}
-                  onChange={(e) => updateField('invoiceNumber', e.target.value)}
-                  className={`${inputClassFor('invoiceNumber')} tabular-nums`}
+                  value={draft.invoice_number}
+                  onChange={(e) => setDraft((p) => ({ ...p, invoice_number: e.target.value }))}
+                  className={`${inputClassFor('invoice_number')} tabular-nums`}
                 />
               </div>
-
               <div className="flex flex-col gap-gutter-xs">
-                <div className="flex items-center justify-between gap-gutter-xs">
-                  <label
-                    htmlFor="po-number"
-                    className="font-label text-label-sm text-light-on-surface-variant"
-                  >
-                    Purchase order number
-                  </label>
-                  {renderBadge(draft.fieldStatuses.poNumber)}
-                </div>
+                {renderFieldHeader('po-number', 'Purchase order number', 'po_number')}
                 <input
                   id="po-number"
                   type="text"
-                  value={draft.poNumber}
-                  onChange={(e) => updateField('poNumber', e.target.value)}
-                  className={`${inputClassFor('poNumber')} tabular-nums`}
+                  value={draft.po_number}
+                  onChange={(e) => setDraft((p) => ({ ...p, po_number: e.target.value }))}
+                  className={`${inputClassFor('po_number')} tabular-nums`}
                 />
               </div>
-
               <div className="flex flex-col gap-gutter-xs">
-                <div className="flex items-center justify-between gap-gutter-xs">
-                  <label
-                    htmlFor="invoice-date"
-                    className="font-label text-label-sm text-light-on-surface-variant"
-                  >
-                    Invoice date
-                  </label>
-                  {renderBadge(draft.fieldStatuses.invoiceDate)}
-                </div>
+                {renderFieldHeader('invoice-date', 'Invoice date', 'invoice_date')}
                 <input
                   id="invoice-date"
                   type="text"
-                  value={draft.invoiceDate}
-                  onChange={(e) => updateField('invoiceDate', e.target.value)}
-                  className={`${inputClassFor('invoiceDate')} tabular-nums`}
+                  value={draft.invoice_date}
+                  onChange={(e) => setDraft((p) => ({ ...p, invoice_date: e.target.value }))}
+                  className={`${inputClassFor('invoice_date')} tabular-nums`}
                 />
               </div>
-
               <div className="flex flex-col gap-gutter-xs">
-                <div className="flex items-center justify-between gap-gutter-xs">
-                  <label
-                    htmlFor="due-date"
-                    className="font-label text-label-sm text-light-on-surface-variant"
-                  >
-                    Due date
-                  </label>
-                  {renderBadge(draft.fieldStatuses.dueDate)}
-                </div>
+                {renderFieldHeader('due-date', 'Due date', 'due_date')}
                 <input
                   id="due-date"
                   type="text"
-                  value={draft.dueDate}
-                  onChange={(e) => updateField('dueDate', e.target.value)}
-                  className={`${inputClassFor('dueDate')} tabular-nums`}
+                  value={draft.due_date}
+                  onChange={(e) => setDraft((p) => ({ ...p, due_date: e.target.value }))}
+                  className={`${inputClassFor('due_date')} tabular-nums`}
+                />
+              </div>
+              <div className="flex flex-col gap-gutter-xs">
+                {renderFieldHeader('currency', 'Currency', 'currency')}
+                <input
+                  id="currency"
+                  type="text"
+                  value={draft.currency}
+                  onChange={(e) => setDraft((p) => ({ ...p, currency: e.target.value }))}
+                  className={inputClassFor('currency')}
                 />
               </div>
             </div>
@@ -456,97 +570,120 @@ export function ReviewPage() {
 
           <div className="border-t border-light-outline-variant" />
 
-          {/* Section 3: Line Items */}
           <fieldset className="flex flex-col gap-gutter-sm">
             <div className="flex items-center justify-between gap-gutter-sm">
               <legend className="font-title text-title-md text-light-on-surface">
                 Line items
               </legend>
               <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
-                {draft.lineItems.length} item{draft.lineItems.length === 1 ? '' : 's'}
+                {draft.line_items.length} item{draft.line_items.length === 1 ? '' : 's'}
               </span>
             </div>
 
-            <div className="rounded-md bg-light-surface-container-low border border-light-outline-variant divide-y divide-light-outline-variant">
-              {draft.lineItems.map((item, idx) => {
-                const isCorrected = item.status === 'corrected'
-                return (
-                  <div
-                    key={item.id}
-                    className={`p-gutter-sm flex flex-col gap-gutter-xs ${
-                      isCorrected ? 'bg-light-surface-container' : ''
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-gutter-sm">
-                      <input
-                        type="text"
-                        aria-label={`Line item ${idx + 1} description`}
-                        value={item.description}
-                        onChange={(e) => updateLineItem(idx, 'description', e.target.value)}
-                        className="flex-1 min-w-0 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant px-gutter-sm py-gutter-xs font-body text-body-md text-light-on-surface focus:border-light-primary"
-                      />
-                      {renderBadge(item.status || 'verified')}
+            {draft.line_items.length === 0 ? (
+              <p className="font-body text-label-sm text-light-on-surface-variant">
+                No line items extracted yet.
+              </p>
+            ) : (
+              <div className="rounded-md bg-light-surface-container-low border border-light-outline-variant divide-y divide-light-outline-variant">
+                {draft.line_items.map((item, idx) => {
+                  const badge = FIELD_BADGE_MAP[item.field_status] || FIELD_BADGE_MAP.extracted
+                  return (
+                    <div key={item.id} className="p-gutter-sm flex flex-col gap-gutter-xs">
+                      <div className="flex items-center justify-between gap-gutter-sm">
+                        <input
+                          type="text"
+                          aria-label={`Line item ${idx + 1} description`}
+                          value={item.description}
+                          onChange={(e) =>
+                            setDraft((p) => ({
+                              ...p,
+                              line_items: p.line_items.map((li, i) =>
+                                i === idx ? { ...li, description: e.target.value } : li,
+                              ),
+                            }))
+                          }
+                          className="flex-1 min-w-0 rounded-sm bg-light-surface-container-lowest border border-light-outline-variant px-gutter-sm py-gutter-xs font-body text-body-md text-light-on-surface focus:border-light-primary"
+                        />
+                        <StatusMarker tone={badge.tone} label={badge.label} compact />
+                      </div>
+                      <div className="grid grid-cols-3 gap-gutter-sm">
+                        <div className="flex flex-col gap-gutter-xs">
+                          <label
+                            htmlFor={`li-${idx}-qty`}
+                            className="font-label text-label-sm text-light-on-surface-variant"
+                          >
+                            Quantity
+                          </label>
+                          <input
+                            id={`li-${idx}-qty`}
+                            type="text"
+                            value={item.quantity}
+                            onChange={(e) =>
+                              setDraft((p) => ({
+                                ...p,
+                                line_items: p.line_items.map((li, i) =>
+                                  i === idx ? { ...li, quantity: e.target.value } : li,
+                                ),
+                              }))
+                            }
+                            className="w-full rounded-sm bg-light-surface-container-lowest border border-light-outline-variant px-gutter-sm py-gutter-xs font-body text-body-md text-light-on-surface tabular-nums focus:border-light-primary"
+                          />
+                        </div>
+                        <div className="flex flex-col gap-gutter-xs">
+                          <label
+                            htmlFor={`li-${idx}-unit`}
+                            className="font-label text-label-sm text-light-on-surface-variant"
+                          >
+                            Unit price
+                          </label>
+                          <input
+                            id={`li-${idx}-unit`}
+                            type="text"
+                            value={item.unit_price}
+                            onChange={(e) =>
+                              setDraft((p) => ({
+                                ...p,
+                                line_items: p.line_items.map((li, i) =>
+                                  i === idx ? { ...li, unit_price: e.target.value } : li,
+                                ),
+                              }))
+                            }
+                            className="w-full rounded-sm bg-light-surface-container-lowest border border-light-outline-variant px-gutter-sm py-gutter-xs font-body text-body-md text-light-on-surface tabular-nums focus:border-light-primary"
+                          />
+                        </div>
+                        <div className="flex flex-col gap-gutter-xs">
+                          <label
+                            htmlFor={`li-${idx}-amt`}
+                            className="font-label text-label-sm text-light-on-surface-variant"
+                          >
+                            Amount
+                          </label>
+                          <input
+                            id={`li-${idx}-amt`}
+                            type="text"
+                            value={item.amount}
+                            onChange={(e) =>
+                              setDraft((p) => ({
+                                ...p,
+                                line_items: p.line_items.map((li, i) =>
+                                  i === idx ? { ...li, amount: e.target.value } : li,
+                                ),
+                              }))
+                            }
+                            className="w-full rounded-sm bg-light-surface-container-lowest border border-light-outline-variant px-gutter-sm py-gutter-xs font-body text-body-md text-light-on-surface tabular-nums focus:border-light-primary"
+                          />
+                        </div>
+                      </div>
                     </div>
-                    <div className="grid grid-cols-3 gap-gutter-sm">
-                      <div className="flex flex-col gap-gutter-xs">
-                        <label
-                          htmlFor={`li-${idx}-qty`}
-                          className="font-label text-label-sm text-light-on-surface-variant"
-                        >
-                          Quantity
-                        </label>
-                        <input
-                          id={`li-${idx}-qty`}
-                          type="text"
-                          value={item.qty}
-                          onChange={(e) => updateLineItem(idx, 'qty', e.target.value)}
-                          className={`w-full rounded-sm bg-light-surface-container-lowest px-gutter-sm py-gutter-xs font-body text-body-md text-light-on-surface tabular-nums focus:border-light-primary border ${
-                            item.highlightField === 'qty' && isCorrected
-                              ? 'border-light-primary'
-                              : 'border-light-outline-variant'
-                          }`}
-                        />
-                      </div>
-                      <div className="flex flex-col gap-gutter-xs">
-                        <label
-                          htmlFor={`li-${idx}-unit`}
-                          className="font-label text-label-sm text-light-on-surface-variant"
-                        >
-                          Unit price
-                        </label>
-                        <input
-                          id={`li-${idx}-unit`}
-                          type="text"
-                          value={item.unitPrice}
-                          onChange={(e) => updateLineItem(idx, 'unitPrice', e.target.value)}
-                          className="w-full rounded-sm bg-light-surface-container-lowest border border-light-outline-variant px-gutter-sm py-gutter-xs font-body text-body-md text-light-on-surface tabular-nums focus:border-light-primary"
-                        />
-                      </div>
-                      <div className="flex flex-col gap-gutter-xs">
-                        <label
-                          htmlFor={`li-${idx}-amt`}
-                          className="font-label text-label-sm text-light-on-surface-variant"
-                        >
-                          Amount
-                        </label>
-                        <input
-                          id={`li-${idx}-amt`}
-                          type="text"
-                          value={item.amount}
-                          onChange={(e) => updateLineItem(idx, 'amount', e.target.value)}
-                          className="w-full rounded-sm bg-light-surface-container-lowest border border-light-outline-variant px-gutter-sm py-gutter-xs font-body text-body-md text-light-on-surface tabular-nums focus:border-light-primary"
-                        />
-                      </div>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
+                  )
+                })}
+              </div>
+            )}
           </fieldset>
 
           <div className="border-t border-light-outline-variant" />
 
-          {/* Section 4: Financial Summary */}
           <fieldset className="flex flex-col gap-gutter-sm">
             <legend className="font-title text-title-md text-light-on-surface pb-gutter-xs">
               Financial summary
@@ -554,59 +691,33 @@ export function ReviewPage() {
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-gutter-sm">
               <div className="flex flex-col gap-gutter-xs min-w-0">
-                <div className="flex items-center justify-between gap-gutter-xs">
-                  <label
-                    htmlFor="summary-subtotal"
-                    className="font-label text-label-sm text-light-on-surface-variant whitespace-nowrap"
-                  >
-                    Subtotal
-                  </label>
-                  {renderBadge(draft.fieldStatuses.subtotal)}
-                </div>
+                {renderFieldHeader('summary-subtotal', 'Subtotal', 'subtotal')}
                 <input
                   id="summary-subtotal"
                   type="text"
                   value={draft.subtotal}
-                  onChange={(e) => updateField('subtotal', e.target.value)}
+                  onChange={(e) => setDraft((p) => ({ ...p, subtotal: e.target.value }))}
                   className={`${inputClassFor('subtotal')} tabular-nums`}
                 />
               </div>
-
               <div className="flex flex-col gap-gutter-xs min-w-0">
-                <div className="flex items-center justify-between gap-gutter-xs">
-                  <label
-                    htmlFor="summary-tax"
-                    className="font-label text-label-sm text-light-on-surface-variant whitespace-nowrap"
-                  >
-                    Tax
-                  </label>
-                  {renderBadge(draft.fieldStatuses.tax)}
-                </div>
+                {renderFieldHeader('summary-tax', 'Tax', 'tax_total')}
                 <input
                   id="summary-tax"
                   type="text"
                   value={draft.tax}
-                  onChange={(e) => updateField('tax', e.target.value)}
-                  className={`${inputClassFor('tax')} tabular-nums`}
+                  onChange={(e) => setDraft((p) => ({ ...p, tax: e.target.value }))}
+                  className={`${inputClassFor('tax_total')} tabular-nums`}
                 />
               </div>
-
               <div className="flex flex-col gap-gutter-xs min-w-0">
-                <div className="flex items-center justify-between gap-gutter-xs">
-                  <label
-                    htmlFor="summary-total"
-                    className="font-label text-label-sm text-light-on-surface whitespace-nowrap"
-                  >
-                    Total
-                  </label>
-                  {renderBadge(draft.fieldStatuses.total)}
-                </div>
+                {renderFieldHeader('summary-total', 'Total', 'grand_total')}
                 <input
                   id="summary-total"
                   type="text"
                   value={draft.total}
-                  onChange={(e) => updateField('total', e.target.value)}
-                  className={`${inputClassFor('total')} tabular-nums`}
+                  onChange={(e) => setDraft((p) => ({ ...p, total: e.target.value }))}
+                  className={`${inputClassFor('grand_total')} tabular-nums`}
                 />
               </div>
             </div>
@@ -614,31 +725,38 @@ export function ReviewPage() {
         </section>
       </div>
 
-      {/* Bottom Action Bar */}
       <footer className="rounded-md bg-light-surface-container-highest border border-light-outline-variant px-gutter-lg py-gutter-md flex flex-wrap items-center justify-between gap-gutter-md">
-        <p className="font-body text-body-md text-light-on-surface-variant">{feedback}</p>
+        <p className="font-body text-body-md text-light-on-surface-variant">
+          {feedback ||
+            (invoice.extracted_at
+              ? `Last extracted ${formatDateTime(invoice.extracted_at)} · Original extracted values preserved separately.`
+              : `Uploaded ${formatDateTime(invoice.created_at)} · Status: ${invoice.processing_status}.`)}
+        </p>
 
         <div className="flex flex-wrap items-center gap-gutter-sm">
           <button
             type="button"
-            onClick={handleSave}
-            className="inline-flex items-center px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-lg text-light-on-surface hover:bg-light-surface-container transition-colors duration-state-change ease-state-change whitespace-nowrap"
+            disabled={Boolean(busyAction)}
+            onClick={() => handleSaveChanges(true)}
+            className="inline-flex items-center px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-lg text-light-on-surface hover:bg-light-surface-container disabled:opacity-50 transition-colors duration-state-change ease-state-change whitespace-nowrap"
           >
-            Save changes
+            {busyAction === 'save' ? 'Saving…' : 'Save changes'}
           </button>
           <button
             type="button"
+            disabled={Boolean(busyAction)}
             onClick={handleRunVerification}
-            className="inline-flex items-center px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-lg text-light-on-surface hover:bg-light-surface-container transition-colors duration-state-change ease-state-change whitespace-nowrap"
+            className="inline-flex items-center px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-lg text-light-on-surface hover:bg-light-surface-container disabled:opacity-50 transition-colors duration-state-change ease-state-change whitespace-nowrap"
           >
-            Run verification
+            {busyAction === 'verify' ? 'Verifying…' : 'Run verification'}
           </button>
           <button
             type="button"
-            onClick={handleSendForReview}
-            className="inline-flex items-center px-gutter-md py-gutter-sm rounded-md bg-light-primary text-light-on-primary font-label text-label-lg hover:bg-light-primary-container transition-colors duration-state-change ease-state-change whitespace-nowrap"
+            disabled={Boolean(busyAction)}
+            onClick={() => navigate(`/invoices/${invoice.id}/report`)}
+            className="inline-flex items-center px-gutter-md py-gutter-sm rounded-md bg-light-primary text-light-on-primary font-label text-label-lg hover:bg-light-primary-container disabled:opacity-50 transition-colors duration-state-change ease-state-change whitespace-nowrap"
           >
-            Send for human review
+            View verification report
           </button>
         </div>
       </footer>

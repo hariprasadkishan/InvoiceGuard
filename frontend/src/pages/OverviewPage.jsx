@@ -4,71 +4,96 @@ import { Search } from 'lucide-react'
 import { useInvoices } from '../context/InvoiceContext'
 import { StatusMarker } from '../components/StatusMarker'
 import {
-  ATTENTION_ALERTS,
-  DUPLICATE_ALERTS,
-  formatCurrency,
-} from '../data/mockInvoices'
+  displayEffectiveCurrency,
+  displayEffectivePo,
+  displayEffectiveTotal,
+  displayInvoiceNumber,
+  displayVendorName,
+  formatMoney,
+  formatShortTime,
+  verificationStatusMeta,
+} from '../utils/invoiceDisplay'
 
 export function OverviewPage() {
   const navigate = useNavigate()
-  const { invoices, activity, counts, selectedCostCentre } = useInvoices()
+  const { invoices, counts, loading, backendOnline, refresh } = useInvoices()
   const [activeTab, setActiveTab] = useState('all')
   const [searchQuery, setSearchQuery] = useState('')
   const [exportNotice, setExportNotice] = useState('')
 
-  const overviewInvoices = useMemo(() => {
-    const base = invoices.filter((inv) => inv.featuredInOverview)
-    if (selectedCostCentre === 'all') return base
-    const scoped = base.filter((inv) => inv.costCentre === selectedCostCentre)
-    return scoped.length ? scoped : base
-  }, [invoices, selectedCostCentre])
+  const recentInvoices = useMemo(() => invoices.slice(0, 12), [invoices])
 
   const tabCounts = useMemo(() => {
-    const attention = overviewInvoices.filter((inv) => inv.status !== 'verified').length
-    const verified = overviewInvoices.filter((inv) => inv.status === 'verified').length
+    const attention = recentInvoices.filter((inv) => inv.verification_status !== 'verified').length
+    const verified = recentInvoices.filter((inv) => inv.verification_status === 'verified').length
     return {
-      all: overviewInvoices.length,
+      all: recentInvoices.length,
       attention,
       verified,
     }
-  }, [overviewInvoices])
+  }, [recentInvoices])
 
   const visibleInvoices = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
-    return overviewInvoices.filter((inv) => {
+    return recentInvoices.filter((inv) => {
       const matchesTab =
         activeTab === 'all' ||
-        (activeTab === 'attention' && inv.status !== 'verified') ||
-        (activeTab === 'verified' && inv.status === 'verified')
+        (activeTab === 'attention' && inv.verification_status !== 'verified') ||
+        (activeTab === 'verified' && inv.verification_status === 'verified')
       const matchesSearch =
         !q ||
-        inv.id.toLowerCase().includes(q) ||
-        inv.vendorName.toLowerCase().includes(q) ||
-        inv.department.toLowerCase().includes(q) ||
-        inv.poNumber.toLowerCase().includes(q)
+        String(inv.id).includes(q) ||
+        displayInvoiceNumber(inv).toLowerCase().includes(q) ||
+        displayVendorName(inv).toLowerCase().includes(q) ||
+        displayEffectivePo(inv).toLowerCase().includes(q) ||
+        (inv.original_filename || '').toLowerCase().includes(q)
       return matchesTab && matchesSearch
     })
-  }, [overviewInvoices, activeTab, searchQuery])
+  }, [recentInvoices, activeTab, searchQuery])
+
+  const attentionList = useMemo(
+    () =>
+      invoices
+        .filter((inv) => inv.verification_status === 'needs_review')
+        .slice(0, 3),
+    [invoices],
+  )
+
+  const duplicateList = useMemo(
+    () =>
+      invoices
+        .filter((inv) => inv.verification_status === 'duplicate')
+        .slice(0, 3),
+    [invoices],
+  )
+
+  const recentUpdates = useMemo(() => invoices.slice(0, 3), [invoices])
 
   const handleExportBatch = () => {
-    const header = ['Invoice ID', 'Vendor', 'Department', 'PO Reference', 'Amount', 'Status']
-    const rows = overviewInvoices.map((inv) => [
+    if (!invoices.length) {
+      setExportNotice('No invoices available to export.')
+      window.setTimeout(() => setExportNotice(''), 3000)
+      return
+    }
+    const header = ['DB ID', 'Invoice Number', 'Vendor', 'PO Reference', 'Amount', 'Verification Status', 'Review Status']
+    const rows = invoices.map((inv) => [
       inv.id,
-      `"${inv.vendorName}"`,
-      `"${inv.department}"`,
-      inv.poNumber,
-      inv.total.toFixed(2),
-      `"${inv.statusLabel}"`,
+      `"${displayInvoiceNumber(inv)}"`,
+      `"${displayVendorName(inv)}"`,
+      `"${displayEffectivePo(inv)}"`,
+      displayEffectiveTotal(inv) ?? '',
+      `"${inv.verification_status}"`,
+      `"${inv.review_status}"`,
     ])
     const csv = [header.join(','), ...rows.map((r) => r.join(','))].join('\n')
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = 'invoiceguard_batch_export.csv'
+    link.download = 'invoiceguard_records.csv'
     link.click()
     URL.revokeObjectURL(url)
-    setExportNotice('Batch CSV exported (demo data).')
+    setExportNotice(`Exported ${invoices.length} invoice${invoices.length === 1 ? '' : 's'} to CSV.`)
     window.setTimeout(() => setExportNotice(''), 3000)
   }
 
@@ -79,10 +104,10 @@ export function OverviewPage() {
   ]
 
   const getRowAction = (inv) => {
-    if (inv.status === 'duplicate') {
+    if (inv.verification_status === 'duplicate') {
       return { label: 'Compare', to: `/invoices/${inv.id}/report` }
     }
-    if (inv.status === 'verified') {
+    if (inv.verification_status === 'verified') {
       return { label: 'Inspect', to: `/invoices/${inv.id}/report` }
     }
     return { label: 'Review', to: `/invoices/${inv.id}/review` }
@@ -108,21 +133,29 @@ export function OverviewPage() {
         <div className="flex items-center gap-gutter-sm">
           <button
             type="button"
+            onClick={refresh}
+            disabled={loading}
+            className="inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-highest text-light-on-surface border border-light-outline-variant hover:bg-light-surface-container disabled:opacity-50 transition-colors duration-state-change ease-state-change"
+          >
+            <span className="font-label text-label-lg">{loading ? 'Syncing…' : 'Refresh'}</span>
+          </button>
+          <button
+            type="button"
             onClick={handleExportBatch}
-            className="inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-highest text-light-on-surface border border-light-outline-variant hover:bg-light-surface-container transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary"
+            className="inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-highest text-light-on-surface border border-light-outline-variant hover:bg-light-surface-container transition-colors duration-state-change ease-state-change"
           >
             <span className="font-label text-label-lg">Export batch</span>
           </button>
           <Link
             to="/upload"
-            className="inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded-md bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change ease-state-change focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-light-primary"
+            className="inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded-md bg-light-primary text-light-on-primary hover:bg-light-primary-container transition-colors duration-state-change ease-state-change"
           >
             <span className="font-label text-label-lg">Upload invoice</span>
           </Link>
         </div>
       </header>
 
-      {/* Summary Metric Grid (Flat Swiss Editorial 4-Column Structure) */}
+      {/* Summary Metric Grid */}
       <section
         aria-label="Invoice processing metrics"
         className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 bg-light-surface-container-highest border border-light-outline-variant rounded-md divide-y sm:divide-y-0 sm:divide-x divide-light-outline-variant"
@@ -133,14 +166,14 @@ export function OverviewPage() {
               Total invoices processed
             </h2>
             <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
-              {counts.totalValue}
+              {counts.totalAmount > 0 ? formatMoney(counts.totalAmount, 'USD') : '—'}
             </span>
           </div>
           <p className="font-display text-display-lg text-light-on-surface tabular-nums">
-            {counts.totalProcessed}
+            {backendOnline === false ? '—' : counts.totalProcessed}
           </p>
           <p className="font-body text-label-sm text-light-on-surface-variant">
-            FY26 December cycle across 4 cost centres.
+            Stored in SQLite verification database.
           </p>
         </article>
 
@@ -154,10 +187,10 @@ export function OverviewPage() {
             </span>
           </div>
           <p className="font-display text-display-lg text-light-on-surface tabular-nums">
-            {counts.awaitingReview}
+            {backendOnline === false ? '—' : counts.awaitingReview}
           </p>
           <p className="font-body text-label-sm text-light-on-surface-variant">
-            PO or tax variance flagged for manual check.
+            Pending extraction, checks, or clerk decision.
           </p>
         </article>
 
@@ -167,11 +200,11 @@ export function OverviewPage() {
               Potential duplicates
             </h2>
             <span className="font-label text-label-sm text-light-error tabular-nums">
-              {counts.duplicatesValue}
+              {counts.duplicateAmount > 0 ? formatMoney(counts.duplicateAmount, 'USD') : '—'}
             </span>
           </div>
           <p className="font-display text-display-lg text-light-on-surface tabular-nums">
-            {counts.duplicates}
+            {backendOnline === false ? '—' : counts.duplicates}
           </p>
           <p className="font-body text-label-sm text-light-on-surface-variant">
             Held pending side-by-side match comparison.
@@ -188,10 +221,10 @@ export function OverviewPage() {
             </span>
           </div>
           <p className="font-display text-display-lg text-light-on-surface tabular-nums">
-            {counts.verified}
+            {backendOnline === false ? '—' : counts.verified}
           </p>
           <p className="font-body text-label-sm text-light-on-surface-variant">
-            Cleared for municipal general ledger posting.
+            Passed all deterministic verification checks.
           </p>
         </article>
       </section>
@@ -206,12 +239,11 @@ export function OverviewPage() {
             Recent invoice activity
           </h2>
           <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
-            Last OCR sync: 14:22 UTC · 98.7% accuracy
+            {backendOnline ? 'Connected to FastAPI backend' : 'Waiting for backend connection'}
           </span>
         </div>
 
         <div className="w-full flex flex-col gap-gutter-md">
-          {/* Underline Tabs */}
           <div className="flex flex-wrap items-center justify-between gap-gutter-md border-b border-light-outline-variant">
             <div role="tablist" aria-label="Invoice queue views" className="flex items-center gap-gutter-lg">
               {tabs.map((tab) => {
@@ -236,7 +268,6 @@ export function OverviewPage() {
             </div>
           </div>
 
-          {/* Search Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-gutter-md">
             <form
               role="search"
@@ -259,11 +290,10 @@ export function OverviewPage() {
             </form>
 
             <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
-              Showing {visibleInvoices.length} of {overviewInvoices.length} invoices
+              Showing {visibleInvoices.length} of {recentInvoices.length} invoices
             </span>
           </div>
 
-          {/* Table */}
           <div className="w-full overflow-x-auto border border-light-outline-variant rounded-md">
             <table className="w-full text-left border-collapse">
               <thead>
@@ -278,7 +308,7 @@ export function OverviewPage() {
                     scope="col"
                     className="px-gutter-md py-gutter-sm font-label text-label-sm text-light-on-surface-variant whitespace-nowrap"
                   >
-                    Supplier &amp; department
+                    Supplier &amp; file
                   </th>
                   <th
                     scope="col"
@@ -307,18 +337,39 @@ export function OverviewPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-light-outline-variant">
-                {visibleInvoices.length === 0 ? (
+                {loading && invoices.length === 0 ? (
                   <tr>
                     <td
                       colSpan={6}
                       className="px-gutter-md py-gutter-xl text-center font-body text-body-md text-light-on-surface-variant"
                     >
-                      No invoices match the current filter.
+                      Loading invoices from backend…
+                    </td>
+                  </tr>
+                ) : visibleInvoices.length === 0 ? (
+                  <tr>
+                    <td
+                      colSpan={6}
+                      className="px-gutter-md py-gutter-xl text-center font-body text-body-md text-light-on-surface-variant"
+                    >
+                      {invoices.length === 0
+                        ? 'No invoices uploaded yet. Upload your first PDF or image to begin verification.'
+                        : 'No invoices match the current filter.'}
                     </td>
                   </tr>
                 ) : (
                   visibleInvoices.map((inv) => {
                     const action = getRowAction(inv)
+                    const vMeta = verificationStatusMeta(inv.verification_status)
+                    const detailText =
+                      inv.processing_status === 'uploaded'
+                        ? 'Uploaded — ready for Gemini extraction.'
+                        : inv.processing_status === 'failed'
+                          ? 'Processing or extraction failed.'
+                          : inv.duplicate_of_id
+                            ? `Linked to invoice #${inv.duplicate_of_id}.`
+                            : `Review: ${inv.review_status.replaceAll('_', ' ')}`
+
                     return (
                       <tr
                         key={inv.id}
@@ -326,28 +377,24 @@ export function OverviewPage() {
                         className="hover:bg-light-surface-container transition-colors duration-state-change ease-state-change cursor-pointer"
                       >
                         <td className="px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface tabular-nums whitespace-nowrap">
-                          {inv.id}
+                          {displayInvoiceNumber(inv)}
                         </td>
                         <td className="px-gutter-md py-gutter-sm">
                           <div className="font-label text-label-lg text-light-on-surface">
-                            {inv.vendorName}
+                            {displayVendorName(inv)}
                           </div>
                           <div className="font-body text-label-sm text-light-on-surface-variant">
-                            {inv.department}
+                            {inv.original_filename}
                           </div>
                         </td>
                         <td className="px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface-variant tabular-nums whitespace-nowrap">
-                          {inv.poNumber}
+                          {displayEffectivePo(inv)}
                         </td>
                         <td className="px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface text-right tabular-nums whitespace-nowrap">
-                          {formatCurrency(inv.total)}
+                          {formatMoney(displayEffectiveTotal(inv), displayEffectiveCurrency(inv))}
                         </td>
                         <td className="px-gutter-md py-gutter-sm">
-                          <StatusMarker
-                            tone={inv.status}
-                            label={inv.statusLabel}
-                            detail={inv.statusNote}
-                          />
+                          <StatusMarker tone={vMeta.tone} label={vMeta.label} detail={detailText} />
                         </td>
                         <td
                           className="px-gutter-md py-gutter-sm text-right"
@@ -375,7 +422,6 @@ export function OverviewPage() {
         aria-label="Operational highlights"
         className="grid grid-cols-1 lg:grid-cols-3 bg-light-surface-container-highest border border-light-outline-variant rounded-md divide-y lg:divide-y-0 lg:divide-x divide-light-outline-variant"
       >
-        {/* Invoices Requiring Attention */}
         <article className="p-gutter-lg flex flex-col justify-between gap-gutter-md">
           <div className="flex flex-col gap-gutter-md">
             <header className="flex items-center justify-between gap-gutter-sm">
@@ -383,26 +429,36 @@ export function OverviewPage() {
                 Invoices requiring attention
               </h2>
               <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
-                {counts.awaitingReview}
+                {counts.needsReviewStrict}
               </span>
             </header>
-            <ul className="flex flex-col divide-y divide-light-outline-variant">
-              {ATTENTION_ALERTS.map((item) => (
-                <li key={item.id} className="py-gutter-sm">
-                  <div className="border-l-2 border-warning pl-gutter-sm flex flex-col gap-gutter-xs">
-                    <div className="flex items-center justify-between gap-gutter-sm">
-                      <span className="font-label text-label-sm text-warning">{item.label}</span>
-                      <span className="font-body text-label-sm text-light-on-surface tabular-nums">
-                        {item.id}
-                      </span>
-                    </div>
-                    <p className="font-body text-body-md text-light-on-surface-variant">
-                      {item.text}
-                    </p>
-                  </div>
-                </li>
-              ))}
-            </ul>
+            {attentionList.length === 0 ? (
+              <p className="font-body text-body-md text-light-on-surface-variant py-gutter-sm">
+                No invoices currently flagged for review.
+              </p>
+            ) : (
+              <ul className="flex flex-col divide-y divide-light-outline-variant">
+                {attentionList.map((inv) => (
+                  <li key={inv.id} className="py-gutter-sm">
+                    <Link to={`/invoices/${inv.id}/review`} className="block">
+                      <div className="border-l-2 border-warning pl-gutter-sm flex flex-col gap-gutter-xs">
+                        <div className="flex items-center justify-between gap-gutter-sm">
+                          <span className="font-label text-label-sm text-warning">
+                            Needs review
+                          </span>
+                          <span className="font-body text-label-sm text-light-on-surface tabular-nums">
+                            {displayInvoiceNumber(inv)}
+                          </span>
+                        </div>
+                        <p className="font-body text-body-md text-light-on-surface-variant">
+                          {displayVendorName(inv)}
+                        </p>
+                      </div>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
           <footer className="pt-gutter-sm border-t border-light-outline-variant">
             <Link
@@ -414,30 +470,37 @@ export function OverviewPage() {
           </footer>
         </article>
 
-        {/* Verification Activity Timeline */}
         <article className="p-gutter-lg flex flex-col justify-between gap-gutter-md">
           <div className="flex flex-col gap-gutter-md">
             <header className="flex items-center justify-between gap-gutter-sm">
               <h2 className="font-title text-title-md text-light-on-surface">
                 Verification activity timeline
               </h2>
-              <span className="font-body text-label-sm text-light-on-surface-variant">Today</span>
+              <span className="font-body text-label-sm text-light-on-surface-variant">Recent</span>
             </header>
-            <ol className="flex flex-col divide-y divide-light-outline-variant">
-              {activity.slice(0, 3).map((ev) => (
-                <li key={ev.id} className="py-gutter-sm flex items-start gap-gutter-sm">
-                  <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums shrink-0 pt-[2px]">
-                    {ev.time}
-                  </span>
-                  <div className="min-w-0">
-                    <p className="font-body text-body-md text-light-on-surface">{ev.title}</p>
-                    <p className="font-body text-label-sm text-light-on-surface-variant">
-                      {ev.detail}
-                    </p>
-                  </div>
-                </li>
-              ))}
-            </ol>
+            {recentUpdates.length === 0 ? (
+              <p className="font-body text-body-md text-light-on-surface-variant py-gutter-sm">
+                Activity will appear here after uploading invoices.
+              </p>
+            ) : (
+              <ol className="flex flex-col divide-y divide-light-outline-variant">
+                {recentUpdates.map((inv) => (
+                  <li key={inv.id} className="py-gutter-sm flex items-start gap-gutter-sm">
+                    <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums shrink-0 pt-[2px]">
+                      {formatShortTime(inv.updated_at || inv.created_at)}
+                    </span>
+                    <div className="min-w-0">
+                      <p className="font-body text-body-md text-light-on-surface truncate">
+                        {displayInvoiceNumber(inv)} · {inv.processing_status}
+                      </p>
+                      <p className="font-body text-label-sm text-light-on-surface-variant truncate">
+                        {displayVendorName(inv)}
+                      </p>
+                    </div>
+                  </li>
+                ))}
+              </ol>
+            )}
           </div>
           <footer className="pt-gutter-sm border-t border-light-outline-variant">
             <Link
@@ -449,7 +512,6 @@ export function OverviewPage() {
           </footer>
         </article>
 
-        {/* Recent Duplicate Alerts */}
         <article className="p-gutter-lg flex flex-col justify-between gap-gutter-md">
           <div className="flex flex-col gap-gutter-md">
             <header className="flex items-center justify-between gap-gutter-sm">
@@ -460,25 +522,34 @@ export function OverviewPage() {
                 {counts.duplicates} held
               </span>
             </header>
-            <ul className="flex flex-col divide-y divide-light-outline-variant">
-              {DUPLICATE_ALERTS.map((item) => (
-                <li key={item.id} className="py-gutter-sm">
-                  <div className="border-l-2 border-light-error pl-gutter-sm flex flex-col gap-gutter-xs">
-                    <div className="flex items-center justify-between gap-gutter-sm">
-                      <span className="font-label text-label-sm text-light-error">
-                        {item.label}
-                      </span>
-                      <span className="font-body text-label-sm text-light-on-surface tabular-nums">
-                        {item.id}
-                      </span>
-                    </div>
-                    <p className="font-body text-body-md text-light-on-surface-variant">
-                      {item.text}
-                    </p>
-                  </div>
-                </li>
-              ))}
-            </ul>
+            {duplicateList.length === 0 ? (
+              <p className="font-body text-body-md text-light-on-surface-variant py-gutter-sm">
+                No duplicate alerts detected.
+              </p>
+            ) : (
+              <ul className="flex flex-col divide-y divide-light-outline-variant">
+                {duplicateList.map((inv) => (
+                  <li key={inv.id} className="py-gutter-sm">
+                    <Link to={`/invoices/${inv.id}/report`} className="block">
+                      <div className="border-l-2 border-light-error pl-gutter-sm flex flex-col gap-gutter-xs">
+                        <div className="flex items-center justify-between gap-gutter-sm">
+                          <span className="font-label text-label-sm text-light-error">
+                            Duplicate detected
+                          </span>
+                          <span className="font-body text-label-sm text-light-on-surface tabular-nums">
+                            {displayInvoiceNumber(inv)}
+                          </span>
+                        </div>
+                        <p className="font-body text-body-md text-light-on-surface-variant">
+                          {displayVendorName(inv)}
+                          {inv.duplicate_of_id ? ` · matches #${inv.duplicate_of_id}` : ''}
+                        </p>
+                      </div>
+                    </Link>
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
           <footer className="pt-gutter-sm border-t border-light-outline-variant">
             <Link

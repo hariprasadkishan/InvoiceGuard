@@ -1,40 +1,191 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
+import {
+  getInvoice,
+  getInvoiceFileUrl,
+  getInvoicePageUrl,
+  submitDecision,
+  verifyInvoice,
+} from '../api/client'
 import { useInvoices } from '../context/InvoiceContext'
-import { InvoiceDocumentSheet } from '../components/InvoiceDocumentSheet'
 import { StatusMarker } from '../components/StatusMarker'
-import { buildVerificationData, formatCurrency } from '../data/mockInvoices'
+import {
+  displayEffectiveCurrency,
+  displayEffectiveTotal,
+  displayInvoiceNumber,
+  displayVendorName,
+  formatDateTime,
+  formatMoney,
+  formatShortTime,
+  verificationStatusMeta,
+} from '../utils/invoiceDisplay'
 
-const TIMELINE_TONES = {
-  verified: { border: 'border-verified', text: 'text-verified' },
-  error: { border: 'border-light-error', text: 'text-light-error' },
-  warning: { border: 'border-warning', text: 'text-on-warning-container' },
+const CHECK_TONE = {
+  PASS: 'verified',
+  FAIL: 'error',
+  NOT_APPLICABLE: 'pending',
+}
+
+const EVENT_TONE = {
+  received: 'verified',
+  extracted: 'verified',
+  arithmetic: 'verified',
+  edited: 'corrected',
+  approved: 'verified',
+  flagged_duplicate: 'error',
+  rejected: 'error',
+  failed: 'error',
+  needs_review: 'warning',
 }
 
 export function ReportPage() {
   const { id } = useParams()
-  const { getInvoice, setInvoiceDecision } = useInvoices()
-  const invoice = getInvoice(id)
-  const report = buildVerificationData(invoice)
+  const { refresh } = useInvoices()
 
+  const [invoice, setInvoice] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
+  const [actionError, setActionError] = useState('')
   const [decisionNote, setDecisionNote] = useState('')
-  const [showCompareNote, setShowCompareNote] = useState(false)
+  const [reviewerReason, setReviewerReason] = useState('')
+  const [busy, setBusy] = useState('')
 
-  const handleApprove = () => {
-    setInvoiceDecision(invoice.id, 'approve')
-    setDecisionNote(`${invoice.id} marked as clerk-verified and queued for payment.`)
+  useEffect(() => {
+    let active = true
+    getInvoice(id)
+      .then((data) => {
+        if (!active) return
+        setInvoice(data)
+        setLoadError('')
+      })
+      .catch((err) => {
+        if (!active) return
+        setLoadError(err?.message || `Unable to load verification report for invoice #${id}.`)
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [id])
+
+  const handleRunVerify = async () => {
+    if (busy || !invoice) return
+    setActionError('')
+    setDecisionNote('')
+    setBusy('verify')
+    try {
+      const report = await verifyInvoice(invoice.id)
+      const updated = await getInvoice(invoice.id)
+      setInvoice(updated)
+      await refresh()
+      setDecisionNote(
+        `Verification completed: ${report.overall_status} (${report.checks_passed} passed, ${report.checks_failed} failed).`,
+      )
+    } catch (err) {
+      setActionError(err?.message || 'Verification failed.')
+    } finally {
+      setBusy('')
+    }
   }
 
-  const handleFlagDuplicate = () => {
-    setInvoiceDecision(invoice.id, 'duplicate')
-    setDecisionNote(
-      `${invoice.id} flagged as duplicate of ${invoice.duplicateOf || 'prior record'} and held.`,
+  const handleDecision = async (decision) => {
+    if (busy || !invoice) return
+    setActionError('')
+    setDecisionNote('')
+    setBusy(decision)
+    try {
+      const updated = await submitDecision(invoice.id, {
+        decision,
+        reviewer: 'clerk',
+        reason: reviewerReason.trim() || undefined,
+        duplicate_of_id:
+          decision === 'flag_duplicate' ? invoice.duplicate_of_id || undefined : undefined,
+      })
+      setInvoice(updated)
+      setReviewerReason('')
+      await refresh()
+      setDecisionNote(
+        `Decision recorded: ${decision.replaceAll('_', ' ')} (review status: ${updated.review_status.replaceAll('_', ' ')}).`,
+      )
+    } catch (err) {
+      setActionError(err?.message || 'Unable to record decision.')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  if (loading) {
+    return (
+      <div className="rounded-md bg-light-surface-container-highest border border-light-outline-variant p-gutter-xl text-center font-body text-body-md text-light-on-surface-variant">
+        Loading verification report…
+      </div>
     )
+  }
+
+  if (loadError || !invoice) {
+    return (
+      <div className="flex flex-col gap-gutter-md">
+        <div
+          role="alert"
+          className="border-l-2 border-light-error bg-light-error-container px-gutter-md py-gutter-md rounded-sm font-body text-body-md text-light-on-error-container"
+        >
+          {loadError || `Invoice #${id} not found.`}
+        </div>
+        <Link to="/invoices" className="font-label text-label-lg text-light-primary hover:underline">
+          Back to invoice records
+        </Link>
+      </div>
+    )
+  }
+
+  const checks = invoice.verification_checks || []
+  const events = invoice.verification_events || []
+  const arithmetic = checks.filter((c) => c.category === 'arithmetic')
+  const required = checks.filter((c) => c.category === 'required_fields')
+  const dateCurrency = checks.filter((c) => c.category === 'date_currency')
+  const duplicateChecks = checks.filter((c) => c.category === 'duplicate')
+  const quality = checks.filter((c) => c.category === 'extraction_quality')
+
+  const vMeta = verificationStatusMeta(invoice.verification_status)
+  const previewSrc =
+    invoice.mime_type === 'application/pdf' && (invoice.rendered_pages || []).length > 0
+      ? getInvoicePageUrl(invoice.id, 1)
+      : getInvoiceFileUrl(invoice.id)
+
+  const renderCheckList = (list, emptyText) => {
+    if (!list.length) {
+      return (
+        <p className="px-gutter-md py-gutter-sm font-body text-label-sm text-light-on-surface-variant">
+          {emptyText}
+        </p>
+      )
+    }
+    return list.map((chk) => (
+      <div
+        key={chk.id}
+        className="px-gutter-md py-gutter-sm flex items-start justify-between gap-gutter-sm"
+      >
+        <div className="flex flex-col min-w-0">
+          <span className="font-label text-label-lg text-light-on-surface">
+            {chk.check_name.replaceAll('_', ' ')}
+          </span>
+          <span className="font-body text-label-sm text-light-on-surface-variant">
+            {chk.summary}
+          </span>
+        </div>
+        <StatusMarker
+          tone={CHECK_TONE[chk.status] || 'pending'}
+          label={chk.status}
+          compact
+        />
+      </div>
+    ))
   }
 
   return (
     <div className="flex flex-col gap-gutter-md">
-      {/* Workspace Header & Final Status */}
       <header className="flex flex-wrap items-start justify-between gap-gutter-md pb-gutter-md border-b border-light-outline-variant">
         <div className="flex flex-col gap-gutter-xs">
           <div className="flex flex-wrap items-center gap-gutter-sm">
@@ -42,90 +193,67 @@ export function ReportPage() {
               Verification report
             </h1>
             <span className="px-gutter-sm py-gutter-xs rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-lg text-light-on-surface tabular-nums whitespace-nowrap">
-              {invoice.id}
+              {displayInvoiceNumber(invoice)}
             </span>
           </div>
           <p className="font-body text-body-md text-light-on-surface-variant text-pretty">
-            Review the checks performed on this invoice.
+            Deterministic verification checks and human review audit log.
           </p>
         </div>
 
-        {/* Final Status */}
         <StatusMarker
-          tone={
-            invoice.status === 'verified'
-              ? 'verified'
-              : invoice.status === 'duplicate'
-                ? 'error'
-                : report.overallStatus
-          }
-          label={
-            invoice.status === 'verified'
-              ? 'Clerk verified'
-              : invoice.status === 'duplicate'
-                ? 'Duplicate hold active'
-                : report.overallTitle
-          }
-          detail={`${report.overallSummary} · ${invoice.id}`}
+          tone={vMeta.tone}
+          label={vMeta.label}
+          detail={`Review: ${invoice.review_status.replaceAll('_', ' ')} · ${displayVendorName(invoice)}`}
         />
       </header>
 
-      {/* Plain-spoken Authenticity Disclaimer Banner */}
       <div
         role="note"
         className="rounded-md bg-light-surface-container-highest border border-light-outline-variant px-gutter-md py-gutter-sm flex items-center justify-between gap-gutter-md flex-wrap"
       >
         <p className="font-body text-body-md text-light-on-surface-variant text-pretty max-w-3xl">
-          {report.disclaimer}
+          Automated checks verify internal arithmetic, required fields, date/currency consistency,
+          and duplicates only. Human review is mandatory and this system never initiates payments.
         </p>
-        <span className="font-body text-label-sm text-light-on-surface-variant whitespace-nowrap tabular-nums">
-          Checked {invoice.checkedAt}
-        </span>
+        <div className="flex items-center gap-gutter-sm">
+          <span className="font-body text-label-sm text-light-on-surface-variant whitespace-nowrap tabular-nums">
+            {invoice.verified_at
+              ? `Checked ${formatDateTime(invoice.verified_at)}`
+              : 'Not verified yet'}
+          </span>
+          <button
+            type="button"
+            disabled={Boolean(busy)}
+            onClick={handleRunVerify}
+            className="px-gutter-sm py-gutter-xs rounded-md bg-light-surface-container border border-light-outline-variant font-label text-label-sm text-light-on-surface hover:bg-light-surface-container-highest disabled:opacity-50 whitespace-nowrap"
+          >
+            {busy === 'verify' ? 'Running…' : 'Run verification'}
+          </button>
+        </div>
       </div>
 
-      {/* Verification Grid: Checks (Left 7 cols) + Evidence Panel (Right 5 cols) */}
+      {actionError ? (
+        <div
+          role="alert"
+          className="border-l-2 border-light-error bg-light-error-container px-gutter-md py-gutter-sm rounded-sm font-body text-body-md text-light-on-error-container"
+        >
+          {actionError}
+        </div>
+      ) : null}
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-gutter-md items-start min-w-0">
-        {/* LEFT COLUMN: 5 Verification Sections */}
         <div className="lg:col-span-7 flex flex-col gap-gutter-md min-w-0">
           {/* 1. Arithmetic Verification */}
           <section
             aria-label="Arithmetic verification"
             className="rounded-md bg-light-surface-container-highest border border-light-outline-variant p-gutter-md flex flex-col gap-gutter-sm"
           >
-            <div className="flex items-center justify-between gap-gutter-sm">
-              <h2 className="font-title text-title-md text-light-on-surface">
-                Arithmetic verification
-              </h2>
-              <StatusMarker
-                tone={report.arithmeticStatus.includes('Passed') ? 'verified' : 'warning'}
-                label={report.arithmeticStatus}
-                compact
-              />
-            </div>
-
+            <h2 className="font-title text-title-md text-light-on-surface">
+              Arithmetic verification
+            </h2>
             <div className="rounded-md bg-light-surface-container-low border border-light-outline-variant divide-y divide-light-outline-variant">
-              {report.arithmeticChecks.map((check) => (
-                <div
-                  key={check.label}
-                  className="px-gutter-md py-gutter-sm flex items-center justify-between gap-gutter-sm"
-                >
-                  <div className="flex flex-col">
-                    <span className="font-label text-label-lg text-light-on-surface">
-                      {check.label}
-                    </span>
-                    <span className="font-body text-label-sm text-light-on-surface-variant">
-                      {check.detail}
-                    </span>
-                  </div>
-                  <span
-                    className={`font-body text-label-sm tabular-nums whitespace-nowrap ${
-                      check.passed ? 'text-verified' : 'text-warning'
-                    }`}
-                  >
-                    {check.value}
-                  </span>
-                </div>
-              ))}
+              {renderCheckList(arithmetic, 'Run verification to evaluate arithmetic checks.')}
             </div>
           </section>
 
@@ -138,224 +266,95 @@ export function ReportPage() {
               <h2 className="font-title text-title-md text-light-on-surface">
                 Duplicate detection
               </h2>
-              <StatusMarker
-                tone={report.duplicateDetected ? 'error' : 'verified'}
-                label={report.duplicateSummary}
-                compact
-              />
+              {invoice.duplicate_of_id ? (
+                <Link
+                  to={`/invoices/${invoice.duplicate_of_id}/review`}
+                  className="font-label text-label-sm text-light-error hover:underline"
+                >
+                  Open matched invoice #{invoice.duplicate_of_id}
+                </Link>
+              ) : null}
             </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 bg-light-surface-container-low border border-light-outline-variant rounded-md divide-y sm:divide-y-0 sm:divide-x divide-light-outline-variant">
-              <div className="p-gutter-sm flex flex-col gap-gutter-xs">
-                <span className="font-label text-label-sm text-light-on-surface-variant">
-                  Compare vendor
-                </span>
-                <span
-                  className={`font-label text-label-lg ${
-                    report.duplicateComparison.vendor.flagged
-                      ? 'text-light-error'
-                      : 'text-verified'
-                  }`}
-                >
-                  {report.duplicateComparison.vendor.match}
-                </span>
-                <span className="font-body text-label-sm text-light-on-surface-variant truncate">
-                  {report.duplicateComparison.vendor.value}
-                </span>
-              </div>
-              <div className="p-gutter-sm flex flex-col gap-gutter-xs">
-                <span className="font-label text-label-sm text-light-on-surface-variant">
-                  Compare invoice no.
-                </span>
-                <span
-                  className={`font-label text-label-lg ${
-                    report.duplicateComparison.invoiceNo.flagged
-                      ? 'text-light-error'
-                      : 'text-verified'
-                  }`}
-                >
-                  {report.duplicateComparison.invoiceNo.match}
-                </span>
-                <span className="font-body text-label-sm text-light-on-surface-variant truncate tabular-nums">
-                  {report.duplicateComparison.invoiceNo.value}
-                </span>
-              </div>
-              <div className="p-gutter-sm flex flex-col gap-gutter-xs">
-                <span className="font-label text-label-sm text-light-on-surface-variant">
-                  Compare amount
-                </span>
-                <span
-                  className={`font-label text-label-lg ${
-                    report.duplicateComparison.amount.flagged
-                      ? 'text-light-error'
-                      : 'text-verified'
-                  }`}
-                >
-                  {report.duplicateComparison.amount.match}
-                </span>
-                <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
-                  {report.duplicateComparison.amount.value}
-                </span>
-              </div>
+            <div className="rounded-md bg-light-surface-container-low border border-light-outline-variant divide-y divide-light-outline-variant">
+              {renderCheckList(duplicateChecks, 'Run verification to check for duplicates.')}
             </div>
-
-            {report.duplicateComparison.matchedSummary ? (
-              <div className="rounded-md bg-light-error-container border border-light-outline-variant px-gutter-md py-gutter-sm flex flex-col gap-gutter-sm">
-                <div className="flex items-center justify-between gap-gutter-md flex-wrap">
-                  <div className="border-l-2 border-light-error pl-gutter-sm flex flex-col gap-gutter-xs min-w-0">
-                    <span className="font-label text-label-sm text-light-on-error-container">
-                      Matching previous invoice
-                    </span>
-                    <p className="font-body text-label-sm text-light-on-error-container tabular-nums">
-                      {report.duplicateComparison.matchedSummary}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowCompareNote((v) => !v)}
-                    className="px-gutter-sm py-gutter-xs rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-sm text-light-on-surface hover:bg-light-surface-container whitespace-nowrap transition-colors duration-state-change ease-state-change"
-                  >
-                    Compare invoices
-                  </button>
-                </div>
-                {showCompareNote ? (
-                  <div className="border-t border-light-error/25 pt-gutter-xs flex flex-wrap items-center justify-between gap-gutter-sm font-body text-label-sm text-light-on-error-container">
-                    <span>
-                      Identical vendor ({invoice.vendorName}) and total (
-                      {formatCurrency(invoice.total)}) with different invoice IDs.
-                    </span>
-                    {invoice.duplicateOf ? (
-                      <Link
-                        to={`/invoices/${invoice.duplicateOf}/review`}
-                        className="underline font-label text-label-sm"
-                      >
-                        Open {invoice.duplicateOf}
-                      </Link>
-                    ) : null}
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
           </section>
 
-          {/* 3. Required Field Verification & 4. Extraction Quality */}
+          {/* 3. Required Fields & Date/Currency */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-gutter-md">
             <section
               aria-label="Required field verification"
               className="rounded-md bg-light-surface-container-highest border border-light-outline-variant p-gutter-md flex flex-col gap-gutter-sm"
             >
-              <div className="flex items-center justify-between gap-gutter-sm">
-                <h2 className="font-title text-title-md text-light-on-surface">
-                  Required fields
-                </h2>
-                <StatusMarker tone="verified" label={report.requiredFieldsStatus} compact />
+              <h2 className="font-title text-title-md text-light-on-surface">Required fields</h2>
+              <div className="rounded-md bg-light-surface-container-low border border-light-outline-variant divide-y divide-light-outline-variant">
+                {renderCheckList(required, 'No required-field checks recorded yet.')}
               </div>
-
-              <ul className="rounded-md bg-light-surface-container-low border border-light-outline-variant divide-y divide-light-outline-variant">
-                {report.requiredFields.map((field) => (
-                  <li
-                    key={field.label}
-                    className="px-gutter-sm py-gutter-xs flex items-center justify-between gap-gutter-xs"
-                  >
-                    <span className="font-body text-body-md text-light-on-surface">
-                      {field.label}
-                    </span>
-                    <StatusMarker tone={field.status} label={field.value} compact />
-                  </li>
-                ))}
-              </ul>
             </section>
 
             <section
-              aria-label="Extraction quality"
+              aria-label="Date and currency checks"
               className="rounded-md bg-light-surface-container-highest border border-light-outline-variant p-gutter-md flex flex-col gap-gutter-sm"
             >
-              <div className="flex items-center justify-between gap-gutter-sm">
-                <h2 className="font-title text-title-md text-light-on-surface">
-                  Extraction quality
-                </h2>
-                <StatusMarker
-                  tone={report.extractionQualityStatus.includes('Needs') ? 'warning' : 'verified'}
-                  label={report.extractionQualityStatus}
-                  compact
-                />
+              <h2 className="font-title text-title-md text-light-on-surface">
+                Date &amp; currency
+              </h2>
+              <div className="rounded-md bg-light-surface-container-low border border-light-outline-variant divide-y divide-light-outline-variant">
+                {renderCheckList(dateCurrency, 'No date/currency checks recorded yet.')}
               </div>
-
-              <ul className="rounded-md bg-light-surface-container-low border border-light-outline-variant divide-y divide-light-outline-variant">
-                {report.extractionQuality.map((item) => (
-                  <li
-                    key={item.label}
-                    className="px-gutter-sm py-gutter-xs flex items-center justify-between gap-gutter-xs"
-                  >
-                    <span className="font-body text-body-md text-light-on-surface">
-                      {item.label}
-                    </span>
-                    <span
-                      className={`font-body text-label-sm whitespace-nowrap tabular-nums ${
-                        item.tone === 'warning' ? 'text-warning' : 'text-verified'
-                      }`}
-                    >
-                      {item.value}
-                    </span>
-                  </li>
-                ))}
-              </ul>
             </section>
           </div>
 
-          {/* 5. Verification Activity Timeline */}
+          {/* 4. Extraction Quality */}
+          <section
+            aria-label="Extraction quality"
+            className="rounded-md bg-light-surface-container-highest border border-light-outline-variant p-gutter-md flex flex-col gap-gutter-sm"
+          >
+            <h2 className="font-title text-title-md text-light-on-surface">Extraction quality</h2>
+            <div className="rounded-md bg-light-surface-container-low border border-light-outline-variant divide-y divide-light-outline-variant">
+              {renderCheckList(quality, 'No extraction quality checks recorded yet.')}
+            </div>
+          </section>
+
+          {/* 5. Audit History Timeline */}
           <section
             aria-label="Verification activity"
             className="rounded-md bg-light-surface-container-highest border border-light-outline-variant p-gutter-md flex flex-col gap-gutter-sm"
           >
             <div className="flex items-center justify-between gap-gutter-sm">
-              <h2 className="font-title text-title-md text-light-on-surface">
-                Verification activity
-              </h2>
+              <h2 className="font-title text-title-md text-light-on-surface">Audit history</h2>
               <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
-                {report.timeline.length} events
+                {events.length} event{events.length === 1 ? '' : 's'}
               </span>
             </div>
 
-            <ol className="rounded-md bg-light-surface-container-low border border-light-outline-variant divide-y divide-light-outline-variant">
-              {report.timeline.map((event) => {
-                const tone = TIMELINE_TONES[event.tone] || TIMELINE_TONES.verified
-                return (
+            {events.length === 0 ? (
+              <p className="font-body text-label-sm text-light-on-surface-variant">
+                No events recorded yet.
+              </p>
+            ) : (
+              <ol className="rounded-md bg-light-surface-container-low border border-light-outline-variant divide-y divide-light-outline-variant">
+                {events.map((ev) => (
                   <li
-                    key={`${event.status}-${event.time}`}
-                    className={`flex items-center justify-between gap-gutter-sm px-gutter-md py-gutter-sm ${
-                      event.highlight ? 'bg-warning-container' : ''
-                    }`}
+                    key={ev.id}
+                    className="flex items-center justify-between gap-gutter-sm px-gutter-md py-gutter-sm"
                   >
-                    <div className={`border-l-2 ${tone.border} pl-gutter-sm flex flex-col`}>
-                      <span className={`font-label text-label-sm ${tone.text}`}>
-                        {event.status}
-                      </span>
-                      <span
-                        className={`font-body text-body-md ${
-                          event.highlight ? 'text-on-warning-container' : 'text-light-on-surface'
-                        }`}
-                      >
-                        {event.text}
-                      </span>
-                    </div>
-                    <span
-                      className={`font-body text-label-sm tabular-nums whitespace-nowrap ${
-                        event.highlight
-                          ? 'text-on-warning-container'
-                          : 'text-light-on-surface-variant'
-                      }`}
-                    >
-                      {event.time}
+                    <StatusMarker
+                      tone={EVENT_TONE[ev.event_type] || 'pending'}
+                      label={`${ev.status_label} · ${ev.actor}`}
+                      detail={ev.message}
+                    />
+                    <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums whitespace-nowrap">
+                      {formatShortTime(ev.created_at)}
                     </span>
                   </li>
-                )
-              })}
-            </ol>
+                ))}
+              </ol>
+            )}
           </section>
         </div>
 
-        {/* RIGHT COLUMN: Evidence Panel */}
+        {/* RIGHT COLUMN: Document Evidence & Clerk Decision */}
         <aside
           aria-label="Evidence panel"
           className="lg:col-span-5 rounded-md bg-light-surface-container-highest border border-light-outline-variant p-gutter-md flex flex-col gap-gutter-md min-w-0"
@@ -366,88 +365,99 @@ export function ReportPage() {
                 Document evidence
               </h2>
               <p className="font-body text-label-sm text-light-on-surface-variant">
-                Compare extracted values with source scan
+                Rendered source document preview
               </p>
             </div>
-            <span className="font-body text-label-sm text-light-on-surface-variant whitespace-nowrap">
-              {invoice.filename}
+            <span className="font-body text-label-sm text-light-on-surface-variant truncate max-w-44">
+              {invoice.original_filename}
             </span>
           </div>
 
-          {/* Source Document Excerpt */}
-          <div className="rounded-md bg-light-surface-container-low p-gutter-sm">
-            <InvoiceDocumentSheet
-              invoice={invoice}
-              excerpt
-              flaggedCropNote={report.flaggedCropNote}
+          <div className="rounded-md bg-light-surface-container-low p-gutter-sm max-h-72 overflow-auto flex items-start justify-center">
+            <img
+              src={previewSrc}
+              alt={`${invoice.original_filename} preview`}
+              className="w-full rounded-sm bg-light-surface-container-lowest border border-light-outline-variant document-sheet"
             />
           </div>
 
-          {/* Side-by-Side Field Verification */}
-          <div className="flex flex-col gap-gutter-xs">
-            <span className="font-label text-label-sm text-light-on-surface-variant">
-              Side-by-side field verification
-            </span>
-            <div className="rounded-md bg-light-surface-container-low border border-light-outline-variant divide-y divide-light-outline-variant">
-              {report.evidenceComparison.map((row) => (
-                <div
-                  key={row.label}
-                  className="px-gutter-sm py-gutter-xs flex items-center justify-between gap-gutter-sm"
-                >
-                  <div className="min-w-0">
-                    <div className="font-label text-label-sm text-light-on-surface-variant">
-                      {row.label}
-                    </div>
-                    <div
-                      className={`truncate tabular-nums ${
-                        row.tone === 'warning'
-                          ? 'font-body text-label-sm text-warning'
-                          : 'font-body text-body-md text-light-on-surface'
-                      }`}
-                    >
-                      {row.value}
-                    </div>
-                  </div>
-                  <span
-                    className={`font-label text-label-sm whitespace-nowrap tabular-nums ${
-                      row.tone === 'warning' ? 'text-warning' : 'text-verified'
-                    }`}
-                  >
-                    {row.badge}
-                  </span>
-                </div>
-              ))}
+          <div className="rounded-md bg-light-surface-container-low border border-light-outline-variant divide-y divide-light-outline-variant">
+            <div className="px-gutter-sm py-gutter-xs flex items-center justify-between gap-gutter-sm">
+              <span className="font-label text-label-sm text-light-on-surface-variant">Vendor</span>
+              <span className="font-body text-body-md text-light-on-surface truncate">
+                {displayVendorName(invoice)}
+              </span>
+            </div>
+            <div className="px-gutter-sm py-gutter-xs flex items-center justify-between gap-gutter-sm">
+              <span className="font-label text-label-sm text-light-on-surface-variant">
+                Grand total
+              </span>
+              <span className="font-body text-body-md text-light-on-surface tabular-nums">
+                {formatMoney(displayEffectiveTotal(invoice), displayEffectiveCurrency(invoice))}
+              </span>
             </div>
           </div>
 
-          {/* Clerk Decision Actions */}
           <div className="pt-gutter-xs border-t border-light-outline-variant flex flex-col gap-gutter-sm">
-            <p className="font-body text-label-sm text-light-on-surface-variant">
-              {decisionNote ||
-                'Confirm PO reference and duplicate status before approving payment.'}
-            </p>
+            <label
+              htmlFor="decision-reason"
+              className="font-label text-label-sm text-light-on-surface-variant"
+            >
+              Reviewer note / reason (required to acknowledge a possible duplicate)
+            </label>
+            <textarea
+              id="decision-reason"
+              rows={2}
+              value={reviewerReason}
+              onChange={(e) => setReviewerReason(e.target.value)}
+              placeholder="Document your verification note..."
+              className="w-full rounded-md bg-light-surface-container-lowest border border-light-outline-variant px-gutter-sm py-gutter-xs font-body text-body-md text-light-on-surface focus:border-light-primary"
+            />
+
+            {decisionNote ? (
+              <p
+                role="status"
+                className="font-body text-label-sm text-verified"
+              >
+                {decisionNote}
+              </p>
+            ) : null}
+
             <div className="flex flex-wrap items-center gap-gutter-sm">
               <button
                 type="button"
-                onClick={handleApprove}
-                className="flex-1 inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded-md bg-light-primary text-light-on-primary font-label text-label-lg hover:bg-light-primary-container transition-colors duration-state-change ease-state-change whitespace-nowrap"
+                disabled={Boolean(busy)}
+                onClick={() => handleDecision('approve')}
+                className="flex-1 inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded-md bg-light-primary text-light-on-primary font-label text-label-lg hover:bg-light-primary-container disabled:opacity-50 whitespace-nowrap"
               >
-                Approve &amp; verify
+                {busy === 'approve' ? 'Approving…' : 'Approve & verify'}
               </button>
               <button
                 type="button"
-                onClick={handleFlagDuplicate}
-                className="inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-lg text-light-error hover:bg-light-error-container transition-colors duration-state-change ease-state-change whitespace-nowrap"
+                disabled={Boolean(busy)}
+                onClick={() => handleDecision('flag_duplicate')}
+                className="inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-lg text-light-error hover:bg-light-error-container disabled:opacity-50 whitespace-nowrap"
               >
-                Flag duplicate
+                {busy === 'flag_duplicate' ? 'Flagging…' : 'Flag duplicate'}
               </button>
             </div>
-            <Link
-              to={`/invoices/${invoice.id}/review`}
-              className="font-label text-label-sm text-light-on-surface-variant hover:text-light-on-surface transition-colors duration-state-change ease-state-change"
-            >
-              Return to field review
-            </Link>
+
+            <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
+              <button
+                type="button"
+                disabled={Boolean(busy)}
+                onClick={() => handleDecision('reject')}
+                className="font-label text-label-sm text-light-error hover:underline disabled:opacity-50"
+              >
+                Reject invoice
+              </button>
+              <Link
+                to={`/invoices/${invoice.id}/review`}
+                className="font-label text-label-sm text-light-on-surface-variant hover:text-light-on-surface"
+              >
+                Return to field review
+              </Link>
+            </div>
           </div>
         </aside>
       </div>

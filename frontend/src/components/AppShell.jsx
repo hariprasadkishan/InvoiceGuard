@@ -20,7 +20,15 @@ import { useInvoices } from '../context/InvoiceContext'
 
 export function AppShell({ children }) {
   const { pathname, search } = useLocation()
-  const { counts, costCentres, selectedCostCentre, setSelectedCostCentre } = useInvoices()
+  const {
+    counts,
+    costCentres,
+    selectedCostCentre,
+    setSelectedCostCentre,
+    backendOnline,
+    error: backendError,
+    refresh,
+  } = useInvoices()
   const [sidebarOpen, setSidebarOpen] = useState(true)
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [batchFilter, setBatchFilter] = useState('')
@@ -83,9 +91,9 @@ export function AppShell({ children }) {
         {
           key: 'needs-review',
           label: 'Needs Review',
-          to: '/invoices/INV-2026-1048/review',
+          to: '/invoices?status=needs_review',
           icon: FileSearch,
-          count: counts.awaitingReview,
+          count: counts.needsReviewStrict,
           countTone: 'text-[#E5B567]',
           activeCountTone: 'text-[#E5B567]',
         },
@@ -363,6 +371,23 @@ export function AppShell({ children }) {
         ) : null}
 
         <main className="flex-1 bg-light-background p-gutter-lg lg:p-gutter-xl flex flex-col gap-gutter-lg min-w-0">
+          {backendOnline === false ? (
+            <div
+              role="alert"
+              className="rounded-md bg-light-error-container border border-light-outline-variant border-l-2 border-l-light-error px-gutter-md py-gutter-sm flex flex-wrap items-center justify-between gap-gutter-sm"
+            >
+              <span className="font-body text-body-md text-light-on-error-container">
+                {backendError || 'Backend API is unavailable. Start FastAPI on port 8000.'}
+              </span>
+              <button
+                type="button"
+                onClick={refresh}
+                className="px-gutter-sm py-gutter-xs rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-sm text-light-on-surface hover:bg-light-surface-container transition-colors duration-state-change ease-state-change"
+              >
+                Retry connection
+              </button>
+            </div>
+          ) : null}
           {children}
         </main>
       </div>

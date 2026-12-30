@@ -1,10 +1,13 @@
 """Invoice read endpoints."""
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
-from ..config import settings
+from ..config import BACKEND_ROOT, settings
 from ..database import get_db
 from ..schemas import (
     InvoiceCorrectionRequest,
@@ -217,6 +220,64 @@ def list_invoices(
         limit=limit,
     )
     return InvoiceListResponse(items=items, total=total, skip=skip, limit=limit)
+
+
+def _safe_resolve_under(base_dir: Path, raw_path: str | None) -> Path | None:
+    if not raw_path:
+        return None
+    candidate = Path(raw_path)
+    resolved = candidate.resolve() if candidate.is_absolute() else (BACKEND_ROOT / candidate).resolve()
+    try:
+        resolved.relative_to(base_dir.resolve())
+    except ValueError:
+        return None
+    return resolved
+
+
+@router.get("/{invoice_id}/file")
+def get_invoice_file(invoice_id: int, db: Session = Depends(get_db)) -> FileResponse:
+    """Serve the original uploaded invoice document inline."""
+    invoice = invoice_service.get_invoice_by_id(db, invoice_id)
+    if invoice is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Invoice {invoice_id} not found.")
+    file_path = _safe_resolve_under(settings.upload_dir, invoice.stored_path)
+    if file_path is None or not file_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stored invoice file not found.")
+    return FileResponse(
+        path=str(file_path),
+        media_type=invoice.mime_type or "application/octet-stream",
+        filename=invoice.original_filename,
+        content_disposition_type="inline",
+    )
+
+
+@router.get("/{invoice_id}/pages/{page_num}")
+def get_invoice_page(
+    invoice_id: int,
+    page_num: int,
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    """Serve a rendered PNG page (1-indexed) for a processed PDF invoice."""
+    if page_num < 1:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Page number must be >= 1.")
+    invoice = invoice_service.get_invoice_by_id(db, invoice_id)
+    if invoice is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Invoice {invoice_id} not found.")
+    pages = invoice.rendered_pages or []
+    if page_num > len(pages):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Rendered page {page_num} not found for invoice {invoice_id}.",
+        )
+    page_path = _safe_resolve_under(settings.rendered_pages_dir, pages[page_num - 1])
+    if page_path is None or not page_path.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rendered page image missing.")
+    return FileResponse(
+        path=str(page_path),
+        media_type="image/png",
+        filename=f"{invoice.id}_page_{page_num}.png",
+        content_disposition_type="inline",
+    )
 
 
 @router.get("/{invoice_id}", response_model=InvoiceDetailResponse)
