@@ -36,7 +36,7 @@ def _resolve_database_url(raw: str) -> str:
 @dataclass(frozen=True)
 class Settings:
     app_name: str = field(default_factory=lambda: os.getenv("APP_NAME", "InvoiceGuard API"))
-    app_version: str = field(default_factory=lambda: os.getenv("APP_VERSION", "0.3.0"))
+    app_version: str = field(default_factory=lambda: os.getenv("APP_VERSION", "0.4.0"))
     app_env: str = field(default_factory=lambda: os.getenv("APP_ENV", "development"))
     database_url: str = field(
         default_factory=lambda: _resolve_database_url(
@@ -59,10 +59,19 @@ class Settings:
     max_upload_mb: int = field(default_factory=lambda: int(os.getenv("MAX_UPLOAD_MB", "20")))
     max_pdf_pages: int = field(default_factory=lambda: int(os.getenv("MAX_PDF_PAGES", "15")))
     pdf_render_dpi: int = field(default_factory=lambda: int(os.getenv("PDF_RENDER_DPI", "150")))
-    # Reserved for future milestone (never exposed in responses)
+    # Google Gemini API configuration (never exposed in responses or logs)
     gemini_api_key: str = field(
-        default_factory=lambda: os.getenv("GEMINI_API_KEY", ""),
+        default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip(),
         repr=False,
+    )
+    gemini_model: str = field(
+        default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    )
+    gemini_timeout_s: int = field(
+        default_factory=lambda: int(os.getenv("GEMINI_TIMEOUT_S", "90"))
+    )
+    gemini_max_retries: int = field(
+        default_factory=lambda: int(os.getenv("GEMINI_MAX_RETRIES", "3"))
     )
 
     @property

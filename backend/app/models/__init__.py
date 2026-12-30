@@ -5,6 +5,7 @@ from .invoice import (
     InvoiceLineItem,
     VerificationCheck,
     VerificationEvent,
+    utcnow,
 )
 
 __all__ = [
@@ -13,4 +14,5 @@ __all__ = [
     "VerificationCheck",
     "VerificationEvent",
     "ExtractionRun",
+    "utcnow",
 ]

@@ -42,26 +42,34 @@ SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expi
 
 
 def _ensure_invoice_processing_columns() -> None:
-    """Safely add Milestone 3 columns to an existing SQLite invoices table."""
+    """Safely add Milestone 3 & 4 columns to existing SQLite tables."""
     if not settings.database_url.startswith("sqlite"):
         return
 
-    required_columns = {
-        "has_embedded_text": "BOOLEAN NOT NULL DEFAULT 0",
-        "embedded_text": "TEXT",
-        "rendered_pages": "JSON NOT NULL DEFAULT '[]'",
+    table_migrations = {
+        "invoices": {
+            "has_embedded_text": "BOOLEAN NOT NULL DEFAULT 0",
+            "embedded_text": "TEXT",
+            "rendered_pages": "JSON NOT NULL DEFAULT '[]'",
+            "extracted_tax_breakdown": "JSON",
+        },
+        "invoice_line_items": {
+            "confidence": "FLOAT",
+            "evidence": "JSON",
+        },
     }
 
     with engine.begin() as conn:
-        existing = {
-            row[1]
-            for row in conn.exec_driver_sql("PRAGMA table_info(invoices)").fetchall()
-        }
-        for col_name, col_ddl in required_columns.items():
-            if col_name not in existing:
-                conn.exec_driver_sql(
-                    f"ALTER TABLE invoices ADD COLUMN {col_name} {col_ddl}"
-                )
+        for table_name, columns in table_migrations.items():
+            existing = {
+                row[1]
+                for row in conn.exec_driver_sql(f"PRAGMA table_info({table_name})").fetchall()
+            }
+            for col_name, col_ddl in columns.items():
+                if col_name not in existing:
+                    conn.exec_driver_sql(
+                        f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl}"
+                    )
 
 
 def init_db() -> None:

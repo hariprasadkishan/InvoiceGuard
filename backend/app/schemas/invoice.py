@@ -34,6 +34,8 @@ class InvoiceLineItemRead(BaseModel):
     corrected_amount: float | None = None
 
     field_status: str
+    confidence: float | None = None
+    evidence: dict[str, Any] | None = None
     was_edited: bool
     created_at: dt.datetime
     updated_at: dt.datetime
@@ -175,6 +177,7 @@ class InvoiceDetailResponse(InvoiceSummaryResponse):
     extracted_due_date: str | None = None
     extracted_subtotal: float | None = None
     extracted_tax: float | None = None
+    extracted_tax_breakdown: list[dict[str, Any]] | None = None
 
     corrected_vendor_address: str | None = None
     corrected_vendor_tax_id: str | None = None

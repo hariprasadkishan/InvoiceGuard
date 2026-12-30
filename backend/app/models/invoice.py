@@ -75,6 +75,9 @@ class Invoice(Base):
     extracted_currency: Mapped[str | None] = mapped_column(String(16), nullable=True)
     extracted_subtotal: Mapped[float | None] = mapped_column(Float, nullable=True)
     extracted_tax: Mapped[float | None] = mapped_column(Float, nullable=True)
+    extracted_tax_breakdown: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSON, nullable=True
+    )
     extracted_total: Mapped[float | None] = mapped_column(Float, nullable=True)
 
     # Human-corrected values (written only when a clerk edits a field)
@@ -149,7 +152,9 @@ class InvoiceLineItem(Base):
 
     field_status: Mapped[str] = mapped_column(
         String(32), default="uncertain", nullable=False
-    )  # verified | uncertain | corrected
+    )  # verified | uncertain | corrected | missing | unreadable
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    evidence: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
     was_edited: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     created_at: Mapped[dt.datetime] = mapped_column(DateTime, default=utcnow, nullable=False)

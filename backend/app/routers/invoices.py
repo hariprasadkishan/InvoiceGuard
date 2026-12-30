@@ -6,14 +6,25 @@ from sqlalchemy.orm import Session
 
 from ..config import settings
 from ..database import get_db
-from ..schemas import InvoiceDetailResponse, InvoiceListResponse, InvoiceUploadResponse
+from ..schemas import (
+    InvoiceDetailResponse,
+    InvoiceExtractionResponse,
+    InvoiceListResponse,
+    InvoiceUploadResponse,
+)
 from ..services import invoice_service
 from ..services.document_processor import DocumentProcessingError
 from ..services.file_validation import FileValidationError
+from ..services.gemini_extractor import ExtractionError, GeminiRunner
 
 router = APIRouter(prefix="/api/invoices", tags=["invoices"])
 
 _CHUNK_SIZE = 1024 * 1024  # 1 MB
+
+
+def get_gemini_runner() -> GeminiRunner | None:
+    """Dependency hook allowing tests to inject a mock Gemini runner."""
+    return None
 
 
 async def _read_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes:
@@ -75,6 +86,54 @@ async def upload_invoice(
         rendered_pages_count=len(invoice.rendered_pages or []),
         duplicate=is_duplicate,
         duplicate_of_invoice_id=invoice.id if is_duplicate else None,
+        message=message,
+    )
+
+
+@router.post("/{invoice_id}/extract", response_model=InvoiceExtractionResponse)
+def extract_invoice(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+    runner: GeminiRunner | None = Depends(get_gemini_runner),
+) -> InvoiceExtractionResponse:
+    """Run Gemini AI structured extraction on an uploaded invoice."""
+    try:
+        invoice, run, extracted_summary = invoice_service.run_invoice_extraction(
+            db,
+            invoice_id,
+            runner=runner,
+        )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ExtractionError as exc:
+        raise HTTPException(
+            status_code=exc.status_code,
+            detail=str(exc),
+        ) from exc
+
+    doc_meta = (invoice.field_statuses or {}).get("_document", {})
+    unreadable = bool(doc_meta.get("unreadable_document", False))
+    message = (
+        "Document appears unreadable; fields flagged for manual review."
+        if unreadable
+        else f"Extraction completed ({len(extracted_summary['line_items'])} line item(s))."
+    )
+    return InvoiceExtractionResponse(
+        invoice_id=invoice.id,
+        extraction_run_id=run.id,
+        provider=run.provider,
+        model_name=run.model_name,
+        processing_status=invoice.processing_status,
+        unreadable_document=unreadable,
+        document_type=doc_meta.get("document_type"),
+        line_items_count=len(extracted_summary["line_items"]),
+        tax_breakdown=invoice.extracted_tax_breakdown or [],
+        field_statuses=invoice.field_statuses or {},
+        extracted_fields=extracted_summary,
+        latency_ms=run.latency_ms,
         message=message,
     )
 
