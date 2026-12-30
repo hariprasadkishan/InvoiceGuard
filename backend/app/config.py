@@ -36,7 +36,7 @@ def _resolve_database_url(raw: str) -> str:
 @dataclass(frozen=True)
 class Settings:
     app_name: str = field(default_factory=lambda: os.getenv("APP_NAME", "InvoiceGuard API"))
-    app_version: str = field(default_factory=lambda: os.getenv("APP_VERSION", "0.4.0"))
+    app_version: str = field(default_factory=lambda: os.getenv("APP_VERSION", "0.5.0"))
     app_env: str = field(default_factory=lambda: os.getenv("APP_ENV", "development"))
     database_url: str = field(
         default_factory=lambda: _resolve_database_url(

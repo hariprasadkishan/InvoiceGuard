@@ -8,7 +8,15 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from ..config import BACKEND_ROOT, settings
-from ..models import ExtractionRun, Invoice, InvoiceLineItem, VerificationEvent, utcnow
+from ..models import (
+    ExtractionRun,
+    Invoice,
+    InvoiceLineItem,
+    VerificationCheck,
+    VerificationEvent,
+    utcnow,
+)
+from ..schemas.verification import VerificationReportResponse
 from .document_processor import DocumentProcessingError, process_image, process_pdf
 from .file_validation import save_hashed_file, validate_upload_bytes
 from .gemini_extractor import (
@@ -17,6 +25,7 @@ from .gemini_extractor import (
     GeminiRunner,
     extract_invoice_with_gemini,
 )
+from .verification_engine import run_deterministic_verification
 
 
 def get_invoice_by_hash(db: Session, file_hash: str) -> Invoice | None:
@@ -393,6 +402,95 @@ def run_invoice_extraction(
         "line_items": [li.model_dump() for li in parsed.line_items],
     }
     return invoice, run, extracted_summary
+
+
+def verify_invoice(db: Session, invoice_id: int) -> VerificationReportResponse:
+    """Run deterministic verification & multi-tier duplicate detection and persist results."""
+    invoice = get_invoice_by_id(db, invoice_id)
+    if invoice is None:
+        raise LookupError(f"Invoice {invoice_id} not found.")
+
+    other_invoices = list(
+        db.scalars(select(Invoice).where(Invoice.id != invoice.id))
+    )
+    result = run_deterministic_verification(invoice, other_invoices)
+
+    # Link to the active extraction run if present
+    active_run_id = next(
+        (r.id for r in invoice.extraction_runs if r.is_active),
+        None,
+    )
+
+    # Replace previous verification checks for this invoice with the fresh deterministic run
+    db.execute(
+        delete(VerificationCheck).where(VerificationCheck.invoice_id == invoice.id)
+    )
+    for chk in result.checks:
+        db.add(
+            VerificationCheck(
+                invoice_id=invoice.id,
+                extraction_run_id=active_run_id,
+                category=chk.category,
+                check_name=chk.check_name,
+                status=chk.status,
+                summary=chk.summary,
+                expected_value=chk.expected_value,
+                actual_value=chk.actual_value,
+                details=chk.details,
+            )
+        )
+
+    now = utcnow()
+    invoice.verification_status = result.overall_status
+    invoice.duplicate_of_id = result.duplicate_of_id
+    invoice.verified_at = now
+
+    passed_count = sum(1 for c in result.checks if c.status == "PASS")
+    failed_count = sum(1 for c in result.checks if c.status == "FAIL")
+    na_count = sum(1 for c in result.checks if c.status == "NOT_APPLICABLE")
+
+    event_label = (
+        "Verified"
+        if result.overall_status == "verified"
+        else "Failed"
+        if result.overall_status == "failed"
+        else "Needs review"
+    )
+    db.add(
+        VerificationEvent(
+            invoice_id=invoice.id,
+            event_type="arithmetic",
+            actor="system",
+            status_label=event_label,
+            message=(
+                f"Deterministic verification completed: {result.overall_status} "
+                f"({passed_count} passed, {failed_count} failed, {na_count} n/a)."
+            ),
+            event_metadata={
+                "overall_status": result.overall_status,
+                "duplicate_of_id": result.duplicate_of_id,
+                "duplicate_count": len(result.duplicate_findings),
+            },
+        )
+    )
+    db.commit()
+
+    return VerificationReportResponse(
+        invoice_id=invoice.id,
+        overall_status=result.overall_status,
+        duplicate_of_id=result.duplicate_of_id,
+        checks_total=len(result.checks),
+        checks_passed=passed_count,
+        checks_failed=failed_count,
+        checks_not_applicable=na_count,
+        arithmetic_checks=[c for c in result.checks if c.category == "arithmetic"],
+        required_field_checks=[c for c in result.checks if c.category == "required_fields"],
+        date_currency_checks=[c for c in result.checks if c.category == "date_currency"],
+        duplicate_findings=result.duplicate_findings,
+        extraction_quality_checks=[c for c in result.checks if c.category == "extraction_quality"],
+        explanations=result.explanations,
+        verified_at=now,
+    )
 
 
 def list_invoices(

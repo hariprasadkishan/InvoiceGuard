@@ -11,6 +11,7 @@ from ..schemas import (
     InvoiceExtractionResponse,
     InvoiceListResponse,
     InvoiceUploadResponse,
+    VerificationReportResponse,
 )
 from ..services import invoice_service
 from ..services.document_processor import DocumentProcessingError
@@ -136,6 +137,21 @@ def extract_invoice(
         latency_ms=run.latency_ms,
         message=message,
     )
+
+
+@router.post("/{invoice_id}/verify", response_model=VerificationReportResponse)
+def verify_invoice(
+    invoice_id: int,
+    db: Session = Depends(get_db),
+) -> VerificationReportResponse:
+    """Run deterministic verification checks and multi-tier duplicate detection."""
+    try:
+        return invoice_service.verify_invoice(db, invoice_id)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
 
 
 @router.get("", response_model=InvoiceListResponse)
