@@ -20,11 +20,11 @@ from ..schemas.review import InvoiceCorrectionRequest, ReviewDecisionRequest
 from ..schemas.verification import VerificationReportResponse
 from .document_processor import DocumentProcessingError, process_image, process_pdf
 from .file_validation import save_hashed_file, validate_upload_bytes
-from .gemini_extractor import (
+from .xai_extractor import (
     PROMPT_VERSION,
     ExtractionError,
-    GeminiRunner,
-    extract_invoice_with_gemini,
+    XAIRunner,
+    extract_invoice_with_xai,
 )
 from .verification_engine import run_deterministic_verification
 
@@ -174,9 +174,9 @@ def run_invoice_extraction(
     db: Session,
     invoice_id: int,
     *,
-    runner: GeminiRunner | None = None,
+    runner: XAIRunner | None = None,
 ) -> tuple[Invoice, ExtractionRun, dict[str, Any]]:
-    """Run Gemini AI extraction for an uploaded invoice and persist audit + extracted fields.
+    """Run xAI Grok extraction for an uploaded invoice and persist audit + extracted fields.
 
     - Stores every attempt (including failures & raw AI responses) in extraction_runs.
     - Preserves human-corrected values (corrected_*) completely untouched.
@@ -200,7 +200,7 @@ def run_invoice_extraction(
     ]
 
     try:
-        result = extract_invoice_with_gemini(
+        result = extract_invoice_with_xai(
             settings=settings,
             stored_path=stored_path,
             mime_type=invoice.mime_type,
@@ -213,8 +213,8 @@ def run_invoice_extraction(
         failed_run = ExtractionRun(
             invoice_id=invoice.id,
             attempt_number=next_attempt,
-            provider="gemini",
-            model_name=settings.gemini_model,
+            provider="xai",
+            model_name=settings.xai_model,
             status=exc.run_status,
             prompt_version=PROMPT_VERSION,
             raw_response=exc.raw_response,

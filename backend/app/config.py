@@ -59,19 +59,22 @@ class Settings:
     max_upload_mb: int = field(default_factory=lambda: int(os.getenv("MAX_UPLOAD_MB", "20")))
     max_pdf_pages: int = field(default_factory=lambda: int(os.getenv("MAX_PDF_PAGES", "15")))
     pdf_render_dpi: int = field(default_factory=lambda: int(os.getenv("PDF_RENDER_DPI", "150")))
-    # Google Gemini API configuration (never exposed in responses or logs)
-    gemini_api_key: str = field(
-        default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip(),
+    # xAI Grok API configuration (never exposed in responses or logs)
+    xai_api_key: str = field(
+        default_factory=lambda: os.getenv("XAI_API_KEY", "").strip(),
         repr=False,
     )
-    gemini_model: str = field(
-        default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+    xai_base_url: str = field(
+        default_factory=lambda: os.getenv("XAI_BASE_URL", "https://api.x.ai/v1").strip().rstrip("/")
     )
-    gemini_timeout_s: int = field(
-        default_factory=lambda: int(os.getenv("GEMINI_TIMEOUT_S", "90"))
+    xai_model: str = field(
+        default_factory=lambda: os.getenv("XAI_MODEL", "grok-4.7").strip()
     )
-    gemini_max_retries: int = field(
-        default_factory=lambda: int(os.getenv("GEMINI_MAX_RETRIES", "3"))
+    xai_timeout_s: int = field(
+        default_factory=lambda: int(os.getenv("XAI_TIMEOUT_S", "90"))
+    )
+    xai_max_retries: int = field(
+        default_factory=lambda: int(os.getenv("XAI_MAX_RETRIES", "3"))
     )
 
     @property

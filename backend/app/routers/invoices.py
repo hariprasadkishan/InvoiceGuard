@@ -21,7 +21,7 @@ from ..schemas import (
 from ..services import invoice_service
 from ..services.document_processor import DocumentProcessingError
 from ..services.file_validation import FileValidationError
-from ..services.gemini_extractor import ExtractionError, GeminiRunner
+from ..services.xai_extractor import ExtractionError, XAIRunner
 from ..services.invoice_service import ReviewBadRequestError, ReviewConflictError
 
 router = APIRouter(prefix="/api/invoices", tags=["invoices"])
@@ -29,8 +29,8 @@ router = APIRouter(prefix="/api/invoices", tags=["invoices"])
 _CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 
-def get_gemini_runner() -> GeminiRunner | None:
-    """Dependency hook allowing tests to inject a mock Gemini runner."""
+def get_xai_runner() -> XAIRunner | None:
+    """Dependency hook allowing tests to inject a mock xAI Grok runner."""
     return None
 
 
@@ -101,9 +101,9 @@ async def upload_invoice(
 def extract_invoice(
     invoice_id: int,
     db: Session = Depends(get_db),
-    runner: GeminiRunner | None = Depends(get_gemini_runner),
+    runner: XAIRunner | None = Depends(get_xai_runner),
 ) -> InvoiceExtractionResponse:
-    """Run Gemini AI structured extraction on an uploaded invoice."""
+    """Run xAI Grok structured extraction on an uploaded invoice."""
     try:
         invoice, run, extracted_summary = invoice_service.run_invoice_extraction(
             db,
