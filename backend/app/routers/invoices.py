@@ -1,14 +1,82 @@
 """Invoice read endpoints."""
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
+from ..config import settings
 from ..database import get_db
-from ..schemas import InvoiceDetailResponse, InvoiceListResponse
+from ..schemas import InvoiceDetailResponse, InvoiceListResponse, InvoiceUploadResponse
 from ..services import invoice_service
+from ..services.document_processor import DocumentProcessingError
+from ..services.file_validation import FileValidationError
 
 router = APIRouter(prefix="/api/invoices", tags=["invoices"])
+
+_CHUNK_SIZE = 1024 * 1024  # 1 MB
+
+
+async def _read_upload_bounded(upload: UploadFile, max_bytes: int) -> bytes:
+    """Read upload stream in chunks, aborting cleanly if it exceeds max_bytes."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(_CHUNK_SIZE)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise FileValidationError(
+                f"File exceeds the maximum allowed size of {settings.max_upload_mb} MB.",
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+@router.post(
+    "/upload",
+    response_model=InvoiceUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_invoice(
+    response: Response,
+    file: UploadFile = File(..., description="Invoice file (PDF, PNG, JPG, JPEG; max 20 MB)."),
+    db: Session = Depends(get_db),
+) -> InvoiceUploadResponse:
+    """Upload, validate, hash, deduplicate, and preprocess an invoice PDF or image."""
+    try:
+        data = await _read_upload_bounded(file, settings.max_upload_bytes)
+        invoice, is_duplicate, message = invoice_service.ingest_uploaded_invoice(
+            db,
+            raw_filename=file.filename,
+            data=data,
+        )
+    except FileValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except DocumentProcessingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    finally:
+        await file.close()
+
+    if is_duplicate:
+        response.status_code = status.HTTP_200_OK
+
+    return InvoiceUploadResponse(
+        invoice_id=invoice.id,
+        filename=invoice.original_filename,
+        file_type=invoice.mime_type or "application/octet-stream",
+        file_size_bytes=invoice.file_size_bytes,
+        sha256_hash=invoice.file_hash,
+        upload_status="duplicate" if is_duplicate else "uploaded",
+        processing_status=invoice.processing_status,
+        page_count=invoice.page_count,
+        has_embedded_text=invoice.has_embedded_text,
+        rendered_pages_count=len(invoice.rendered_pages or []),
+        duplicate=is_duplicate,
+        duplicate_of_invoice_id=invoice.id if is_duplicate else None,
+        message=message,
+    )
 
 
 @router.get("", response_model=InvoiceListResponse)

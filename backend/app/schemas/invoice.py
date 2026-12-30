@@ -166,6 +166,9 @@ class InvoiceDetailResponse(InvoiceSummaryResponse):
     mime_type: str | None = None
     file_size_bytes: int
     page_count: int
+    has_embedded_text: bool = False
+    embedded_text: str | None = None
+    rendered_pages: list[str] = []
 
     extracted_vendor_address: str | None = None
     extracted_vendor_tax_id: str | None = None
@@ -195,3 +198,19 @@ class InvoiceListResponse(BaseModel):
     total: int
     skip: int
     limit: int
+
+
+class InvoiceUploadResponse(BaseModel):
+    invoice_id: int
+    filename: str
+    file_type: str
+    file_size_bytes: int
+    sha256_hash: str
+    upload_status: str  # uploaded | duplicate | failed
+    processing_status: str  # uploaded | processing | failed | completed
+    page_count: int
+    has_embedded_text: bool
+    rendered_pages_count: int
+    duplicate: bool = False
+    duplicate_of_invoice_id: int | None = None
+    message: str

@@ -40,11 +40,14 @@ class Invoice(Base):
     mime_type: Mapped[str | None] = mapped_column(String(100), nullable=True)
     file_size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     page_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    has_embedded_text: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    embedded_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rendered_pages: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
 
     # Workflow & verification statuses
     processing_status: Mapped[str] = mapped_column(
-        String(32), default="pending", index=True, nullable=False
-    )  # pending | processing | completed | failed
+        String(32), default="uploaded", index=True, nullable=False
+    )  # uploaded | processing | completed | failed
     verification_status: Mapped[str] = mapped_column(
         String(32), default="pending", index=True, nullable=False
     )  # pending | verified | needs_review | duplicate

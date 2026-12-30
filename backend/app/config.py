@@ -16,6 +16,13 @@ def _parse_origins(raw: str) -> list[str]:
     return origins or ["http://localhost:5173"]
 
 
+def _resolve_dir(raw: str) -> Path:
+    path = Path(raw.strip())
+    resolved = (BACKEND_ROOT / path).resolve() if not path.is_absolute() else path.resolve()
+    resolved.mkdir(parents=True, exist_ok=True)
+    return resolved
+
+
 def _resolve_database_url(raw: str) -> str:
     url = raw.strip()
     if url.startswith("sqlite:///./"):
@@ -29,7 +36,7 @@ def _resolve_database_url(raw: str) -> str:
 @dataclass(frozen=True)
 class Settings:
     app_name: str = field(default_factory=lambda: os.getenv("APP_NAME", "InvoiceGuard API"))
-    app_version: str = field(default_factory=lambda: os.getenv("APP_VERSION", "0.2.0"))
+    app_version: str = field(default_factory=lambda: os.getenv("APP_VERSION", "0.3.0"))
     app_env: str = field(default_factory=lambda: os.getenv("APP_ENV", "development"))
     database_url: str = field(
         default_factory=lambda: _resolve_database_url(
@@ -41,11 +48,26 @@ class Settings:
             os.getenv("CORS_ORIGINS", "http://localhost:5173")
         )
     )
+    upload_dir: Path = field(
+        default_factory=lambda: _resolve_dir(os.getenv("UPLOAD_DIR", "./data/uploads"))
+    )
+    rendered_pages_dir: Path = field(
+        default_factory=lambda: _resolve_dir(
+            os.getenv("RENDERED_PAGES_DIR", "./data/rendered_pages")
+        )
+    )
+    max_upload_mb: int = field(default_factory=lambda: int(os.getenv("MAX_UPLOAD_MB", "20")))
+    max_pdf_pages: int = field(default_factory=lambda: int(os.getenv("MAX_PDF_PAGES", "15")))
+    pdf_render_dpi: int = field(default_factory=lambda: int(os.getenv("PDF_RENDER_DPI", "150")))
     # Reserved for future milestone (never exposed in responses)
     gemini_api_key: str = field(
         default_factory=lambda: os.getenv("GEMINI_API_KEY", ""),
         repr=False,
     )
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return self.max_upload_mb * 1024 * 1024
 
 
 settings = Settings()
