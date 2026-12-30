@@ -1,111 +1,167 @@
-:root {
-  --text: #6b6375;
-  --text-h: #08060d;
-  --bg: #fff;
-  --border: #e5e4e7;
-  --code-bg: #f4f3ec;
-  --accent: #aa3bff;
-  --accent-bg: rgba(170, 59, 255, 0.1);
-  --accent-border: rgba(170, 59, 255, 0.5);
-  --social-bg: rgba(244, 243, 236, 0.5);
-  --shadow:
-    rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
+@import "tailwindcss";
 
-  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
-  --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
-  --mono: ui-monospace, Consolas, monospace;
+@theme {
+  /* Colors: Rail & Editorial Semantic */
+  --color-rail-surface: #1C1E22;
+  --color-on-rail-surface: #F4F3EF;
+  --color-rail-active: #2D3036;
 
-  font: 18px/145% var(--sans);
-  letter-spacing: 0.18px;
-  color-scheme: light dark;
-  color: var(--text);
-  background: var(--bg);
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+  --color-verified: #246A52;
+  --color-on-verified: #FFFFFF;
+  --color-verified-container: #EBF3EF;
+  --color-on-verified-container: #1B523F;
 
-  @media (max-width: 1024px) {
-    font-size: 16px;
+  --color-warning: #8F5B14;
+  --color-on-warning: #FFFFFF;
+  --color-warning-container: #F7F0E4;
+  --color-on-warning-container: #6E440C;
+
+  /* Colors: Light Surface Hierarchy */
+  --color-light-primary: #1B2A4A;
+  --color-light-on-primary: #FFFFFF;
+  --color-light-primary-container: #24365C;
+  --color-light-on-primary-container: #E6EAF2;
+
+  --color-light-secondary: #52524E;
+  --color-light-on-secondary: #FFFFFF;
+  --color-light-secondary-container: #EAE8E1;
+  --color-light-on-secondary-container: #1A1A1A;
+
+  --color-light-error: #A63A3A;
+  --color-light-on-error: #FFFFFF;
+  --color-light-error-container: #F7EBEB;
+  --color-light-on-error-container: #7A2626;
+
+  --color-light-background: #F4F3EF;
+  --color-light-on-background: #1A1A1A;
+  --color-light-surface: #FAF9F6;
+  --color-light-surface-dim: #EFEEE9;
+  --color-light-surface-bright: #FFFFFF;
+  --color-light-surface-container-lowest: #FFFFFF;
+  --color-light-surface-container-low: #EFEEE9;
+  --color-light-surface-container: #FAF9F6;
+  --color-light-surface-container-high: #F4F3EF;
+  --color-light-surface-container-highest: #FFFFFF;
+  --color-light-on-surface: #1A1A1A;
+  --color-light-surface-variant: #EAE8E1;
+  --color-light-on-surface-variant: #52524E;
+  --color-light-outline: #C8C5BC;
+  --color-light-outline-variant: #E2E0D8;
+  --color-light-inverse-surface: #1C1E22;
+  --color-light-inverse-on-surface: #F4F3EF;
+  --color-light-inverse-primary: #C4CEE0;
+
+  /* Dark Rail Supporting Tokens */
+  --color-dark-on-surface-variant: #B8B6AF;
+  --color-dark-outline-variant: #32353B;
+
+  /* Spacing */
+  --spacing-gutter-xs: 4px;
+  --spacing-gutter-sm: 8px;
+  --spacing-gutter-md: 16px;
+  --spacing-gutter-lg: 24px;
+  --spacing-gutter-xl: 32px;
+  --spacing-section: 40px;
+  --spacing-page-margin: 24px;
+
+  /* Corner Radii (Architectural Swiss) */
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-xl: 8px;
+  --radius-2xl: 8px;
+  --radius-full: 9999px;
+
+  /* Typography: DM Sans (Neue Montreal fallback) */
+  --font-display: "DM Sans", system-ui, sans-serif;
+  --font-headline: "DM Sans", system-ui, sans-serif;
+  --font-title: "DM Sans", system-ui, sans-serif;
+  --font-body: "DM Sans", system-ui, sans-serif;
+  --font-label: "DM Sans", system-ui, sans-serif;
+
+  --text-display-lg: 36px;
+  --text-display-lg--line-height: 44px;
+  --text-display-lg--letter-spacing: -0.5px;
+  --text-display-lg--font-weight: 400;
+
+  --text-display-lg-mobile: 28px;
+  --text-display-lg-mobile--line-height: 34px;
+  --text-display-lg-mobile--letter-spacing: -0.3px;
+  --text-display-lg-mobile--font-weight: 400;
+
+  --text-headline-lg: 24px;
+  --text-headline-lg--line-height: 32px;
+  --text-headline-lg--letter-spacing: -0.3px;
+  --text-headline-lg--font-weight: 500;
+
+  --text-headline-md: 18px;
+  --text-headline-md--line-height: 26px;
+  --text-headline-md--letter-spacing: -0.2px;
+  --text-headline-md--font-weight: 500;
+
+  --text-title-md: 15px;
+  --text-title-md--line-height: 22px;
+  --text-title-md--letter-spacing: 0px;
+  --text-title-md--font-weight: 500;
+
+  --text-body-md: 14px;
+  --text-body-md--line-height: 20px;
+  --text-body-md--letter-spacing: 0px;
+  --text-body-md--font-weight: 400;
+
+  --text-label-lg: 13px;
+  --text-label-lg--line-height: 18px;
+  --text-label-lg--letter-spacing: 0px;
+  --text-label-lg--font-weight: 500;
+
+  --text-label-sm: 12px;
+  --text-label-sm--line-height: 16px;
+  --text-label-sm--letter-spacing: 0px;
+  --text-label-sm--font-weight: 400;
+
+  /* Motion */
+  --transition-duration-state-change: 120ms;
+  --transition-duration-surface-enter: 180ms;
+  --transition-duration-surface-exit: 150ms;
+  --ease-state-change: ease-out;
+  --ease-surface-enter: cubic-bezier(0.2, 0, 0, 1);
+  --ease-surface-exit: cubic-bezier(0.3, 0, 1, 1);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    min-height: 100vh;
+    background-color: var(--color-light-background);
+    color: var(--color-light-on-background);
+    font-family: var(--font-body);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  * {
+    border-color: var(--color-light-outline-variant);
+  }
+
+  input[type="search"]::-webkit-search-decoration,
+  input[type="search"]::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
+  input:focus,
+  select:focus,
+  textarea:focus {
+    outline: none;
+  }
+
+  button {
+    cursor: pointer;
   }
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --text: #9ca3af;
-    --text-h: #f3f4f6;
-    --bg: #16171d;
-    --border: #2e303a;
-    --code-bg: #1f2028;
-    --accent: #c084fc;
-    --accent-bg: rgba(192, 132, 252, 0.15);
-    --accent-border: rgba(192, 132, 252, 0.5);
-    --social-bg: rgba(47, 48, 58, 0.5);
-    --shadow:
-      rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
-  }
-
-  #social .button-icon {
-    filter: invert(1) brightness(2);
-  }
-}
-
-body {
-  margin: 0;
-}
-
-#root {
-  width: 1126px;
-  max-width: 100%;
-  margin: 0 auto;
-  text-align: center;
-  border-inline: 1px solid var(--border);
-  min-height: 100svh;
-  display: flex;
-  flex-direction: column;
-  box-sizing: border-box;
-}
-
-h1,
-h2 {
-  font-family: var(--heading);
-  font-weight: 500;
-  color: var(--text-h);
-}
-
-h1 {
-  font-size: 56px;
-  letter-spacing: -1.68px;
-  margin: 32px 0;
-  @media (max-width: 1024px) {
-    font-size: 36px;
-    margin: 20px 0;
-  }
-}
-h2 {
-  font-size: 24px;
-  line-height: 118%;
-  letter-spacing: -0.24px;
-  margin: 0 0 8px;
-  @media (max-width: 1024px) {
-    font-size: 20px;
-  }
-}
-p {
-  margin: 0;
-}
-
-code,
-.counter {
-  font-family: var(--mono);
-  display: inline-flex;
-  border-radius: 4px;
-  color: var(--text-h);
-}
-
-code {
-  font-size: 15px;
-  line-height: 135%;
-  padding: 4px 8px;
-  background: var(--code-bg);
+/* Only physical invoice document sheets receive a subtle paper shadow */
+.document-sheet {
+  box-shadow: 0 2px 8px rgba(26, 26, 26, 0.06);
 }
