@@ -1,5 +1,10 @@
 """Pydantic schemas for InvoiceGuard API responses."""
 from .extraction import GeminiInvoiceExtraction, InvoiceExtractionResponse
+from .review import (
+    InvoiceCorrectionRequest,
+    LineItemCorrection,
+    ReviewDecisionRequest,
+)
 from .verification import (
     DuplicateFinding,
     VerificationCheckItem,
@@ -32,4 +37,7 @@ __all__ = [
     "VerificationCheckItem",
     "DuplicateFinding",
     "VerificationReportResponse",
+    "LineItemCorrection",
+    "InvoiceCorrectionRequest",
+    "ReviewDecisionRequest",
 ]

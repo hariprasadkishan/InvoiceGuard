@@ -7,16 +7,19 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..database import get_db
 from ..schemas import (
+    InvoiceCorrectionRequest,
     InvoiceDetailResponse,
     InvoiceExtractionResponse,
     InvoiceListResponse,
     InvoiceUploadResponse,
+    ReviewDecisionRequest,
     VerificationReportResponse,
 )
 from ..services import invoice_service
 from ..services.document_processor import DocumentProcessingError
 from ..services.file_validation import FileValidationError
 from ..services.gemini_extractor import ExtractionError, GeminiRunner
+from ..services.invoice_service import ReviewBadRequestError, ReviewConflictError
 
 router = APIRouter(prefix="/api/invoices", tags=["invoices"])
 
@@ -152,6 +155,38 @@ def verify_invoice(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
+
+
+@router.patch("/{invoice_id}", response_model=InvoiceDetailResponse)
+def correct_invoice(
+    invoice_id: int,
+    payload: InvoiceCorrectionRequest,
+    db: Session = Depends(get_db),
+) -> InvoiceDetailResponse:
+    """Apply human corrections to invoice and line-item fields without overwriting extracted_*."""
+    try:
+        return invoice_service.apply_invoice_corrections(db, invoice_id, payload)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ReviewBadRequestError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.post("/{invoice_id}/decision", response_model=InvoiceDetailResponse)
+def submit_review_decision(
+    invoice_id: int,
+    payload: ReviewDecisionRequest,
+    db: Session = Depends(get_db),
+) -> InvoiceDetailResponse:
+    """Record a human reviewer decision (approve, needs_review, flag_duplicate, reject)."""
+    try:
+        return invoice_service.record_review_decision(db, invoice_id, payload)
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ReviewBadRequestError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except ReviewConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
 @router.get("", response_model=InvoiceListResponse)

@@ -16,6 +16,7 @@ from ..models import (
     VerificationEvent,
     utcnow,
 )
+from ..schemas.review import InvoiceCorrectionRequest, ReviewDecisionRequest
 from ..schemas.verification import VerificationReportResponse
 from .document_processor import DocumentProcessingError, process_image, process_pdf
 from .file_validation import save_hashed_file, validate_upload_bytes
@@ -493,6 +494,301 @@ def verify_invoice(db: Session, invoice_id: int) -> VerificationReportResponse:
     )
 
 
+class ReviewConflictError(ValueError):
+    """Raised when a review action is blocked by validation rules (HTTP 409)."""
+
+
+class ReviewBadRequestError(ValueError):
+    """Raised when a correction payload references invalid items (HTTP 400)."""
+
+
+_HEADER_CORRECTION_MAP: dict[str, tuple[str, str, str]] = {
+    # payload_field: (extracted_col, corrected_col, field_statuses_key)
+    "vendor_name": ("extracted_vendor_name", "corrected_vendor_name", "vendor_name"),
+    "vendor_address": ("extracted_vendor_address", "corrected_vendor_address", "vendor_address"),
+    "vendor_tax_id": ("extracted_vendor_tax_id", "corrected_vendor_tax_id", "vendor_tax_id"),
+    "invoice_number": ("extracted_invoice_number", "corrected_invoice_number", "invoice_number"),
+    "invoice_date": ("extracted_invoice_date", "corrected_invoice_date", "invoice_date"),
+    "due_date": ("extracted_due_date", "corrected_due_date", "due_date"),
+    "po_number": ("extracted_po_number", "corrected_po_number", "po_number"),
+    "currency": ("extracted_currency", "corrected_currency", "currency"),
+    "subtotal": ("extracted_subtotal", "corrected_subtotal", "subtotal"),
+    "tax": ("extracted_tax", "corrected_tax", "tax_total"),
+    "total": ("extracted_total", "corrected_total", "grand_total"),
+}
+
+_LINE_CORRECTION_MAP: dict[str, tuple[str, str]] = {
+    # payload_field: (extracted_col, corrected_col)
+    "description": ("extracted_description", "corrected_description"),
+    "quantity": ("extracted_quantity", "corrected_quantity"),
+    "unit_price": ("extracted_unit_price", "corrected_unit_price"),
+    "amount": ("extracted_amount", "corrected_amount"),
+}
+
+_CRITICAL_CHECK_CATEGORIES = {"arithmetic", "required_fields", "date_currency"}
+
+
+def apply_invoice_corrections(
+    db: Session,
+    invoice_id: int,
+    payload: InvoiceCorrectionRequest,
+) -> Invoice:
+    """Apply human corrections to corrected_* columns without mutating extracted_*.
+
+    Logs an audit event in verification_events and optionally re-runs deterministic
+    verification against the corrected values.
+    """
+    invoice = get_invoice_by_id(db, invoice_id)
+    if invoice is None:
+        raise LookupError(f"Invoice {invoice_id} not found.")
+
+    field_statuses = dict(invoice.field_statuses or {})
+    header_changes: dict[str, dict[str, Any]] = {}
+    line_changes: list[dict[str, Any]] = []
+
+    for payload_field, (ext_col, corr_col, status_key) in _HEADER_CORRECTION_MAP.items():
+        if payload_field not in payload.model_fields_set:
+            continue
+        raw_new = getattr(payload, payload_field)
+        new_val = raw_new.strip() if isinstance(raw_new, str) else raw_new
+        if new_val == "":
+            new_val = None
+
+        current_corr = getattr(invoice, corr_col)
+        old_effective = current_corr if current_corr is not None else getattr(invoice, ext_col)
+        current_meta_status = (
+            field_statuses.get(status_key, {}).get("status")
+            if isinstance(field_statuses.get(status_key), dict)
+            else None
+        )
+        if new_val == old_effective and current_meta_status not in ("uncertain", "unreadable"):
+            continue
+
+        setattr(invoice, corr_col, new_val)
+
+        existing_meta = (
+            dict(field_statuses[status_key])
+            if isinstance(field_statuses.get(status_key), dict)
+            else {}
+        )
+        if existing_meta.get("status") != "corrected":
+            existing_meta["original_status"] = existing_meta.get("status")
+        existing_meta["status"] = "corrected"
+        existing_meta["corrected_by"] = payload.reviewer
+        existing_meta["corrected_at"] = utcnow().isoformat()
+        field_statuses[status_key] = existing_meta
+
+        header_changes[payload_field] = {
+            "previous": old_effective,
+            "new": new_val,
+            "original_extracted": getattr(invoice, ext_col),
+        }
+
+    if payload.line_items:
+        lines_by_id = {item.id: item for item in invoice.line_items}
+        for line_patch in payload.line_items:
+            target = lines_by_id.get(line_patch.id)
+            if target is None:
+                raise ReviewBadRequestError(
+                    f"Line item {line_patch.id} does not belong to invoice {invoice_id}."
+                )
+
+            item_diff: dict[str, dict[str, Any]] = {}
+            for lf, (ext_col, corr_col) in _LINE_CORRECTION_MAP.items():
+                if lf not in line_patch.model_fields_set:
+                    continue
+                raw_new = getattr(line_patch, lf)
+                new_val = raw_new.strip() if isinstance(raw_new, str) else raw_new
+                if new_val == "":
+                    new_val = None
+
+                current_corr = getattr(target, corr_col)
+                old_effective = current_corr if current_corr is not None else getattr(target, ext_col)
+                if new_val == old_effective:
+                    continue
+
+                setattr(target, corr_col, new_val)
+                item_diff[lf] = {
+                    "previous": old_effective,
+                    "new": new_val,
+                    "original_extracted": getattr(target, ext_col),
+                }
+
+            if item_diff:
+                target.field_status = "corrected"
+                target.was_edited = True
+                line_changes.append({"line_item_id": target.id, "changes": item_diff})
+
+    if header_changes or line_changes:
+        invoice.field_statuses = field_statuses
+        invoice.was_edited = True
+        summary_parts = []
+        if header_changes:
+            summary_parts.append(f"{len(header_changes)} header field(s)")
+        if line_changes:
+            summary_parts.append(f"{len(line_changes)} line item(s)")
+        note_suffix = f" Note: {payload.note.strip()}" if payload.note and payload.note.strip() else ""
+
+        db.add(
+            VerificationEvent(
+                invoice_id=invoice.id,
+                event_type="edited",
+                actor=payload.reviewer,
+                status_label="Corrected",
+                message=f"Reviewer corrected {', '.join(summary_parts)}.{note_suffix}",
+                event_metadata={
+                    "header_changes": header_changes,
+                    "line_item_changes": line_changes,
+                    "note": payload.note,
+                },
+            )
+        )
+        db.commit()
+
+        if payload.re_verify:
+            verify_invoice(db, invoice.id)
+
+    refreshed = get_invoice_by_id(db, invoice_id)
+    assert refreshed is not None
+    return refreshed
+
+
+def record_review_decision(
+    db: Session,
+    invoice_id: int,
+    payload: ReviewDecisionRequest,
+) -> Invoice:
+    """Record a human reviewer decision with safety guardrails and full audit trail.
+
+    Never initiates payment.
+    """
+    invoice = get_invoice_by_id(db, invoice_id)
+    if invoice is None:
+        raise LookupError(f"Invoice {invoice_id} not found.")
+
+    prev_review_status = invoice.review_status
+    prev_verification_status = invoice.verification_status
+    reason = payload.reason.strip() if payload.reason and payload.reason.strip() else None
+
+    if payload.decision == "approve":
+        if invoice.processing_status == "failed":
+            raise ReviewConflictError(
+                "Cannot approve an invoice whose processing failed. Re-upload or fix processing first."
+            )
+
+        # Ensure deterministic verification checks exist before allowing approval
+        if not invoice.verification_checks:
+            verify_invoice(db, invoice.id)
+            invoice = get_invoice_by_id(db, invoice_id)
+            assert invoice is not None
+
+        blocking_failures: list[str] = []
+        possible_duplicate_msg: str | None = None
+
+        for chk in invoice.verification_checks:
+            if chk.status != "FAIL":
+                continue
+            details = chk.details if isinstance(chk.details, dict) else {}
+
+            if chk.category in _CRITICAL_CHECK_CATEGORIES:
+                blocking_failures.append(f"{chk.check_name}: {chk.summary}")
+            elif chk.check_name == "document_readability":
+                blocking_failures.append(f"{chk.check_name}: {chk.summary}")
+            elif chk.check_name == "multi_tier_duplicate_detection":
+                strength = details.get("match_strength")
+                if strength == "confirmed":
+                    blocking_failures.append(f"{chk.check_name}: {chk.summary}")
+                elif strength == "possible":
+                    possible_duplicate_msg = chk.summary
+
+        if blocking_failures:
+            raise ReviewConflictError(
+                "Approval blocked due to critical verification failure(s): "
+                + "; ".join(blocking_failures)
+            )
+
+        if possible_duplicate_msg and not reason:
+            raise ReviewConflictError(
+                "Possible duplicate requires explicit reviewer confirmation reason before approval. "
+                f"Detail: {possible_duplicate_msg}"
+            )
+
+        invoice.review_status = "approved"
+        invoice.verified_at = utcnow()
+        event_type = "approved"
+        status_label = "Approved"
+        msg = (
+            f"Invoice approved by {payload.reviewer}."
+            + (f" Reason: {reason}" if reason else "")
+            + (" (Possible duplicate acknowledged.)" if possible_duplicate_msg else "")
+        )
+
+    elif payload.decision == "needs_review":
+        invoice.review_status = "pending_review"
+        invoice.verification_status = "needs_review"
+        event_type = "needs_review"
+        status_label = "Needs review"
+        msg = f"Invoice marked for further review by {payload.reviewer}." + (
+            f" Reason: {reason}" if reason else ""
+        )
+
+    elif payload.decision == "flag_duplicate":
+        if payload.duplicate_of_id is not None:
+            matched = db.get(Invoice, payload.duplicate_of_id)
+            if matched is None:
+                raise ReviewBadRequestError(
+                    f"Referenced duplicate invoice {payload.duplicate_of_id} does not exist."
+                )
+            if matched.id == invoice.id:
+                raise ReviewBadRequestError("An invoice cannot be flagged as a duplicate of itself.")
+            invoice.duplicate_of_id = matched.id
+
+        invoice.review_status = "held"
+        invoice.verification_status = "duplicate"
+        event_type = "flagged_duplicate"
+        status_label = "Duplicate flagged"
+        dup_note = f" (linked to invoice #{invoice.duplicate_of_id})" if invoice.duplicate_of_id else ""
+        msg = f"Invoice flagged as duplicate and held by {payload.reviewer}{dup_note}." + (
+            f" Reason: {reason}" if reason else ""
+        )
+
+    elif payload.decision == "reject":
+        invoice.review_status = "rejected"
+        event_type = "rejected"
+        status_label = "Rejected"
+        msg = f"Invoice rejected by {payload.reviewer}." + (
+            f" Reason: {reason}" if reason else ""
+        )
+    else:
+        raise ReviewBadRequestError(f"Unsupported decision '{payload.decision}'.")
+
+    db.add(
+        VerificationEvent(
+            invoice_id=invoice.id,
+            event_type=event_type,
+            actor=payload.reviewer,
+            status_label=status_label,
+            message=msg,
+            event_metadata={
+                "decision": payload.decision,
+                "reason": reason,
+                "reviewer": payload.reviewer,
+                "previous_review_status": prev_review_status,
+                "new_review_status": invoice.review_status,
+                "previous_verification_status": prev_verification_status,
+                "new_verification_status": invoice.verification_status,
+                "duplicate_of_id": invoice.duplicate_of_id,
+                "payment_initiated": False,
+            },
+        )
+    )
+    db.commit()
+
+    refreshed = get_invoice_by_id(db, invoice_id)
+    assert refreshed is not None
+    return refreshed
+
+
 def list_invoices(
     db: Session,
     *,
@@ -546,5 +842,6 @@ def get_invoice_by_id(db: Session, invoice_id: int) -> Invoice | None:
             selectinload(Invoice.verification_events),
             selectinload(Invoice.extraction_runs),
         )
+        .execution_options(populate_existing=True)
     )
     return db.scalar(stmt)

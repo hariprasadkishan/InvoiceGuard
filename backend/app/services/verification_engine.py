@@ -659,6 +659,9 @@ def _check_extraction_quality(invoice: Invoice) -> list[VerificationCheckItem]:
             continue
         conf = meta.get("confidence")
         st = meta.get("status")
+        if st == "corrected":
+            # Human reviewer explicitly reviewed/corrected this field.
+            continue
         if conf is not None and conf < LOW_CONFIDENCE_THRESHOLD and st != "missing":
             low_conf.append({"field": key, "confidence": conf})
         if st in ("uncertain", "unreadable"):
