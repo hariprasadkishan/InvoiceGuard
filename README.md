@@ -277,12 +277,21 @@ npm run dev
 
 ### Deployment Readiness (Vercel + Render)
 
+Deployment configuration files are included:
+
+- [`render.yaml`](render.yaml) — Render Blueprint for the FastAPI backend (`rootDir: backend`, `$PORT`, `/api/health` check, and Persistent Disk mounted at `/var/data`).
+- [`frontend/vercel.json`](frontend/vercel.json) — Vercel SPA rewrite rule so direct navigation and refreshes on routes like `/upload` and `/invoices/:id/review` never return `404`.
+
 | Component | Target Host | Notes |
 | --- | --- | --- |
-| **Frontend (`frontend/`)** | **Vercel** | Set root directory to `frontend`, build command `npm run build`, output directory `dist`, and configure `VITE_API_BASE_URL` to your deployed Render backend URL. Live URL: `Coming Soon`. |
-| **Backend (`backend/`)** | **Render** | Set root directory to `backend`, build command `pip install -r requirements.txt`, start command `uvicorn app.main:app --host 0.0.0.0 --port $PORT`, and set `GEMINI_API_KEY`, `GEMINI_MODEL`, and `CORS_ORIGINS` (your Vercel origin). Live URL: `Coming Soon`. |
+| **Frontend (`frontend/`)** | **Vercel** | Root directory `frontend`, build command `npm run build`, output directory `dist`, env var `VITE_API_BASE_URL=https://<your-render-service>.onrender.com`. Live URL: `Coming Soon`. |
+| **Backend (`backend/`)** | **Render** | Root directory `backend`, build command `pip install -r requirements.txt`, start command `uvicorn app.main:app --host 0.0.0.0 --port $PORT`, health check `/api/health`, Persistent Disk mounted at **`/var/data`**. Live URL: `Coming Soon`. |
 
-> **Important persistent storage requirement on Render:** Render's default container filesystem is **ephemeral** — SQLite databases and uploaded files stored under `backend/data/` are **wiped on every redeploy or restart**. Before running in production on Render, either attach a **Render Persistent Disk** and point `DATABASE_URL`, `UPLOAD_DIR`, and `RENDERED_PAGES_DIR` to the mounted disk path, or migrate persistence to a managed database (PostgreSQL) and object storage (S3/R2/GCS).
+> **Important persistent storage requirement on Render:** Render's default container filesystem is **ephemeral** — SQLite databases and uploaded files stored under `backend/data/` are **wiped on every redeploy or restart**. Attach a **Render Persistent Disk** mounted at **`/var/data`** (1 GB+ in `render.yaml`) and configure:
+> - `DATA_DIR=/var/data`
+> - `DATABASE_URL=sqlite:////var/data/invoiceguard.db` *(4 slashes for absolute Unix path)*
+> - `UPLOAD_DIR=/var/data/uploads`
+> - `RENDERED_PAGES_DIR=/var/data/rendered_pages`
 
 ---
 

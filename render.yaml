@@ -1,0 +1,44 @@
+services:
+  - type: web
+    name: invoiceguard-api
+    runtime: python
+    rootDir: backend
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    autoDeploy: true
+    disk:
+      name: invoiceguard-data
+      mountPath: /var/data
+      sizeGB: 1
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.1
+      - key: APP_ENV
+        value: production
+      - key: APP_VERSION
+        value: 0.6.0
+      - key: DATA_DIR
+        value: /var/data
+      - key: DATABASE_URL
+        value: sqlite:////var/data/invoiceguard.db
+      - key: UPLOAD_DIR
+        value: /var/data/uploads
+      - key: RENDERED_PAGES_DIR
+        value: /var/data/rendered_pages
+      - key: CORS_ORIGINS
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: GEMINI_TIMEOUT_S
+        value: "90"
+      - key: GEMINI_MAX_RETRIES
+        value: "3"
+      - key: MAX_UPLOAD_MB
+        value: "20"
+      - key: MAX_PDF_PAGES
+        value: "15"
+      - key: PDF_RENDER_DPI
+        value: "150"

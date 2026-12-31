@@ -12,7 +12,7 @@ load_dotenv(BACKEND_ROOT / ".env")
 
 
 def _parse_origins(raw: str) -> list[str]:
-    origins = [item.strip() for item in raw.split(",") if item.strip()]
+    origins = [item.strip().rstrip("/") for item in raw.split(",") if item.strip()]
     return origins or ["http://localhost:5173", "http://127.0.0.1:5173"]
 
 
@@ -32,6 +32,26 @@ def _resolve_dir(raw: str) -> Path:
     return resolved
 
 
+def _resolve_data_dir() -> Path:
+    raw = os.getenv("DATA_DIR", "./data").strip() or "./data"
+    return _resolve_dir(raw)
+
+
+def _default_database_url() -> str:
+    explicit = os.getenv("DATABASE_URL", "").strip()
+    if explicit:
+        return _resolve_database_url(explicit)
+    db_file = _resolve_data_dir() / "invoiceguard.db"
+    return f"sqlite:///{db_file.as_posix()}"
+
+
+def _default_subdir(env_name: str, subdir_name: str) -> Path:
+    explicit = os.getenv(env_name, "").strip()
+    if explicit:
+        return _resolve_dir(explicit)
+    return _resolve_dir(str(_resolve_data_dir() / subdir_name))
+
+
 def _resolve_database_url(raw: str) -> str:
     url = raw.strip()
     if url.startswith("sqlite:///./"):
@@ -47,23 +67,15 @@ class Settings:
     app_name: str = field(default_factory=lambda: os.getenv("APP_NAME", "InvoiceGuard API"))
     app_version: str = field(default_factory=lambda: os.getenv("APP_VERSION", "0.6.0"))
     app_env: str = field(default_factory=lambda: os.getenv("APP_ENV", "development"))
-    database_url: str = field(
-        default_factory=lambda: _resolve_database_url(
-            os.getenv("DATABASE_URL", "sqlite:///./data/invoiceguard.db")
-        )
-    )
+    database_url: str = field(default_factory=_default_database_url)
     cors_origins: list[str] = field(
         default_factory=lambda: _parse_origins(
             os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
         )
     )
-    upload_dir: Path = field(
-        default_factory=lambda: _resolve_dir(os.getenv("UPLOAD_DIR", "./data/uploads"))
-    )
+    upload_dir: Path = field(default_factory=lambda: _default_subdir("UPLOAD_DIR", "uploads"))
     rendered_pages_dir: Path = field(
-        default_factory=lambda: _resolve_dir(
-            os.getenv("RENDERED_PAGES_DIR", "./data/rendered_pages")
-        )
+        default_factory=lambda: _default_subdir("RENDERED_PAGES_DIR", "rendered_pages")
     )
     max_upload_mb: int = field(default_factory=lambda: _parse_int("MAX_UPLOAD_MB", 20, minimum=1))
     max_pdf_pages: int = field(default_factory=lambda: _parse_int("MAX_PDF_PAGES", 15, minimum=1))
