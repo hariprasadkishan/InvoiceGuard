@@ -6,6 +6,22 @@ This document tracks **real manual verification test cases** executed against a 
 
 ---
 
+## Deployment Verification (Live Demo Environment)
+
+| Check | Target | Verified Result |
+| --- | --- | --- |
+| **Backend API** | `https://invoiceguard-ubw1.onrender.com` | Deployed on Render |
+| **Health endpoint** | `https://invoiceguard-ubw1.onrender.com/api/health` | Returned status `ok` |
+| **Database connection** | SQLite (via `/api/health`) | Reported `connected` |
+| **Database tables** | SQLite schema init | `5` tables reported |
+| **API documentation** | `https://invoiceguard-ubw1.onrender.com/docs` | Available |
+| **Frontend deployment** | `https://invoice-guard-lime.vercel.app` | Deployed successfully on Vercel |
+| **Frontend → Backend link** | Vercel → Render API (`VITE_API_BASE_URL` / `CORS_ORIGINS`) | Restored and confirmed working by the user |
+
+> **Note:** This section records deployment connectivity checks only. It does **not** claim live Gemini invoice extraction test cases (`TC-01`–`TC-05`) have passed; those remain `PENDING` below until executed and logged. Render Free instances spin down when idle and use ephemeral storage.
+
+---
+
 ## Run Environment (Fill In Before Testing)
 
 | Field | Value |

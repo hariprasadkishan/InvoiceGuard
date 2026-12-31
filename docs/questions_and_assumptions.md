@@ -26,7 +26,13 @@ This document records the core product assumptions, unanswered stakeholder quest
 - Tier 3 matches **never** auto-reject an invoice; they flag `needs_review` and require an explicit reviewer reason to approve.
 
 ### 1.4 Localization & Deployment Assumptions
-- Single-instance local/pilot deployment backed by **SQLite** with `PRAGMA foreign_keys=ON`.
+- Single-instance deployment backed by **SQLite** with `PRAGMA foreign_keys=ON`.
+- **Deployed demonstration environment:**
+  - Frontend (Vercel): `https://invoice-guard-lime.vercel.app`
+  - Backend API (Render): `https://invoiceguard-ubw1.onrender.com`
+  - Health endpoint (`/api/health`) returned status `ok`, database `connected`, with `5` tables reported.
+  - Frontend deployment completed successfully and frontend-to-backend connectivity was restored and confirmed working by the user.
+- **Render Free tier limitation:** Free instances spin down after inactivity (causing cold-start delays on initial requests) and use **ephemeral storage**. SQLite records and uploaded invoice files are not guaranteed to survive restarts or redeployments. Persistent disks require a paid Render service; the current deployment is intended for demonstration rather than durable production storage.
 - All backend timestamps are stored as naive UTC ISO datetimes and explicitly parsed as UTC on the frontend (`parseServerDate()`).
 - International number formats (US `1,234.56`, European `1.234,56` / `1,50`, Indian `1,23,456.78`, accounting negatives `(42.00)`) are normalized deterministically during verification and manual edits.
 - Mixed-currency invoice sets are never summed into a fake single-currency KPI total; the Overview displays `"Mixed currencies"` when more than one currency is present.

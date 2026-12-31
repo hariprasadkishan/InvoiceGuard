@@ -18,8 +18,12 @@ InvoiceGuard is a full-stack invoice verification and human-review web applicati
 
 ## Live Demo
 
-- **Frontend (Vercel):** `Coming Soon`
-- **Backend API (Render):** `Coming Soon`
+- **Live Application (Vercel):** [https://invoice-guard-lime.vercel.app](https://invoice-guard-lime.vercel.app)
+- **Backend API (Render):** [https://invoiceguard-ubw1.onrender.com](https://invoiceguard-ubw1.onrender.com)
+- **API Health Check:** [https://invoiceguard-ubw1.onrender.com/api/health](https://invoiceguard-ubw1.onrender.com/api/health)
+- **API Documentation (Swagger):** [https://invoiceguard-ubw1.onrender.com/docs](https://invoiceguard-ubw1.onrender.com/docs)
+
+> **Free-tier wake-up note:** The backend runs on a Render Free instance and spins down after inactivity. The first request after an idle period may take 30–60+ seconds while the service wakes up. See [Free Tier Limitations](#important-free-tier-limitations) below.
 
 ---
 
@@ -109,16 +113,16 @@ SQLite database and invoice file storage
 
 ```mermaid
 flowchart TD
-    UI["React + Vite + Tailwind Frontend"] --> API["FastAPI Backend"]
-    API --> PREP["File Validation and Preprocessing (PyMuPDF + Pillow)"]
-    PREP --> STORE["Hash-Based File Storage (uploads and rendered pages)"]
-    API --> AI["Gemini AI Extraction (Printed Values Only)"]
-    AI --> DB["SQLite Database (extracted fields and runs)"]
-    API --> VER["Deterministic Python Verification Engine"]
+    USER["User"] --> FE["Vercel Frontend (React + Vite + Tailwind CSS)"]
+    FE --> BE["Render FastAPI Backend (Python + FastAPI)"]
+    BE --> PDF["PDF Processing (PyMuPDF + Pillow)"]
+    BE --> AI["Google Gemini API (Structured Extraction)"]
+    BE --> DB["SQLite Database (SQLAlchemy 2)"]
+    BE --> VER["Deterministic Python Verification Engine"]
     VER --> DB
-    UI --> REV["Human Review and Corrections"]
+    FE --> REV["Human Review and Corrections"]
     REV --> VER
-    REV --> DEC["Explicit Human Decision (No Automatic Payment or Approval)"]
+    REV --> DEC["Explicit Human Decision (No Auto-Approval or Payment)"]
     DEC --> DB
 ```
 
@@ -275,23 +279,34 @@ npm run dev
 
 - App URL: `http://localhost:5173`
 
-### Deployment Readiness (Vercel + Render)
+### Deployment Configuration (Vercel + Render)
 
 Deployment configuration files are included:
 
-- [`render.yaml`](render.yaml) — Render Blueprint for the FastAPI backend (`rootDir: backend`, `$PORT`, `/api/health` check, and Persistent Disk mounted at `/var/data`).
+- [`render.yaml`](render.yaml) — Render Blueprint template for the FastAPI backend (`rootDir: backend`, `$PORT`, `/api/health` check, and optional Persistent Disk config at `/var/data` for paid services).
 - [`frontend/vercel.json`](frontend/vercel.json) — Vercel SPA rewrite rule so direct navigation and refreshes on routes like `/upload` and `/invoices/:id/review` never return `404`.
 
-| Component | Target Host | Notes |
-| --- | --- | --- |
-| **Frontend (`frontend/`)** | **Vercel** | Root directory `frontend`, build command `npm run build`, output directory `dist`, env var `VITE_API_BASE_URL=https://<your-render-service>.onrender.com`. Live URL: `Coming Soon`. |
-| **Backend (`backend/`)** | **Render** | Root directory `backend`, build command `pip install -r requirements.txt`, start command `uvicorn app.main:app --host 0.0.0.0 --port $PORT`, health check `/api/health`, Persistent Disk mounted at **`/var/data`**. Live URL: `Coming Soon`. |
+| Service | Host | Root Dir | Build Command | Start / Output | Live URL |
+| --- | --- | --- | --- | --- | --- |
+| **Frontend** | **Vercel** | `frontend` | `npm run build` | Output dir: `dist` | [invoice-guard-lime.vercel.app](https://invoice-guard-lime.vercel.app) |
+| **Backend API** | **Render** | `backend` | `pip install -r requirements.txt` | `uvicorn app.main:app --host 0.0.0.0 --port $PORT` | [invoiceguard-ubw1.onrender.com](https://invoiceguard-ubw1.onrender.com) |
 
-> **Important persistent storage requirement on Render:** Render's default container filesystem is **ephemeral** — SQLite databases and uploaded files stored under `backend/data/` are **wiped on every redeploy or restart**. Attach a **Render Persistent Disk** mounted at **`/var/data`** (1 GB+ in `render.yaml`) and configure:
-> - `DATA_DIR=/var/data`
-> - `DATABASE_URL=sqlite:////var/data/invoiceguard.db` *(4 slashes for absolute Unix path)*
-> - `UPLOAD_DIR=/var/data/uploads`
-> - `RENDERED_PAGES_DIR=/var/data/rendered_pages`
+**Required Service Environment Variables**
+
+- **Vercel (Frontend):**
+  - `VITE_API_BASE_URL` — points to the deployed Render backend URL (`https://invoiceguard-ubw1.onrender.com`, no trailing slash).
+- **Render (Backend):**
+  - `CORS_ORIGINS` — allows the deployed Vercel domain (`https://invoice-guard-lime.vercel.app`, no trailing slash).
+  - `GEMINI_API_KEY` — Google Gemini API key (backend-only secret).
+  - `GEMINI_MODEL` — model enabled for your API key (e.g., `gemini-3.5-flash-lite`).
+  - `DATABASE_URL`, `UPLOAD_DIR`, `RENDERED_PAGES_DIR` — storage locations (use a Persistent Disk mount such as `/var/data` on paid Render plans).
+
+### Important Free Tier Limitations
+
+- **Spin-down after inactivity:** Render Free instances sleep when idle; initial requests after inactivity experience a cold-start delay while the backend wakes up.
+- **Ephemeral storage:** Free-tier container storage is **not persistent**. SQLite records and uploaded invoice files are **not guaranteed to survive restarts or redeployments**.
+- **Paid persistent disks:** Attaching a Render Persistent Disk (`mountPath: /var/data` in `render.yaml`) requires a **paid Render service**.
+- **Intended use:** The current live deployment is suitable for **demonstration and evaluation**, not durable production data storage. For durable production deployments, use a Persistent Disk or migrate to managed PostgreSQL and object storage.
 
 ---
 
