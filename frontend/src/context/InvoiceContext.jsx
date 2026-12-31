@@ -60,46 +60,72 @@ export function InvoiceProvider({ children }) {
 
   const counts = useMemo(() => {
     const total = totalCount
-    const awaitingReview = invoices.filter(
-      (inv) =>
-        inv.verification_status === 'needs_review' ||
-        (inv.verification_status === 'pending' && inv.review_status === 'pending_review'),
-    ).length
-    const needsReviewStrict = invoices.filter(
-      (inv) => inv.verification_status === 'needs_review',
-    ).length
-    const duplicates = invoices.filter((inv) => inv.verification_status === 'duplicate').length
-    const verified = invoices.filter((inv) => inv.verification_status === 'verified').length
+    const uploadedCount = invoices.filter((inv) => inv.processing_status === 'uploaded').length
+    const processingCount = invoices.filter((inv) => inv.processing_status === 'processing').length
     const failed = invoices.filter(
       (inv) => inv.processing_status === 'failed' || inv.verification_status === 'failed',
     ).length
+    const duplicateInvoices = invoices.filter(
+      (inv) => inv.verification_status === 'duplicate' || inv.duplicate_of_id !== null,
+    )
+    const duplicates = duplicateInvoices.length
+    const verified = invoices.filter((inv) => inv.verification_status === 'verified').length
+    const needsReviewStrict = invoices.filter(
+      (inv) =>
+        inv.verification_status === 'needs_review' &&
+        inv.processing_status !== 'failed' &&
+        inv.processing_status !== 'uploaded',
+    ).length
+    const awaitingReview = invoices.filter(
+      (inv) =>
+        inv.processing_status === 'uploaded' ||
+        inv.processing_status === 'processing' ||
+        inv.processing_status === 'failed' ||
+        inv.verification_status === 'needs_review' ||
+        (inv.verification_status === 'pending' && inv.review_status === 'pending_review'),
+    ).length
 
-    const totalAmount = invoices.reduce((sum, inv) => {
-      const val = Number(inv.total ?? inv.corrected_total ?? inv.extracted_total)
-      return Number.isFinite(val) ? sum + val : sum
-    }, 0)
-
-    const duplicateAmount = invoices
-      .filter((inv) => inv.verification_status === 'duplicate')
-      .reduce((sum, inv) => {
+    const summarizeAmounts = (list) => {
+      const currencies = new Set()
+      let sum = 0
+      list.forEach((inv) => {
         const val = Number(inv.total ?? inv.corrected_total ?? inv.extracted_total)
-        return Number.isFinite(val) ? sum + val : sum
-      }, 0)
+        if (!Number.isFinite(val)) return
+        sum += val
+        const cur = (inv.corrected_currency || inv.extracted_currency || '').toUpperCase().trim()
+        if (cur) currencies.add(cur)
+      })
+      const mixed = currencies.size > 1
+      return {
+        amount: mixed ? 0 : sum,
+        currency: currencies.size === 1 ? [...currencies][0] : 'USD',
+        mixed,
+      }
+    }
+
+    const totalSummary = summarizeAmounts(invoices)
+    const dupSummary = summarizeAmounts(duplicateInvoices)
 
     const pct = (part) => (total > 0 ? `${((part / total) * 100).toFixed(1)}%` : '0.0%')
 
     return {
       totalProcessed: total,
-      totalAmount,
+      totalAmount: totalSummary.amount,
+      totalCurrency: totalSummary.currency,
+      hasMixedCurrencies: totalSummary.mixed,
+      uploadedCount,
+      processingCount,
       awaitingReview,
       needsReviewStrict,
       awaitingReviewPct: pct(awaitingReview),
       duplicates,
-      duplicateAmount,
+      duplicateAmount: dupSummary.amount,
+      duplicateCurrency: dupSummary.currency,
+      hasMixedDuplicateCurrencies: dupSummary.mixed,
       verified,
       verifiedPct: pct(verified),
       failed,
-      overviewBadge: needsReviewStrict + duplicates,
+      overviewBadge: needsReviewStrict + duplicates + failed,
     }
   }, [invoices, totalCount])
 

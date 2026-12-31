@@ -16,8 +16,7 @@ import {
   displayVendorName,
   formatDateTime,
   formatMoney,
-  formatShortTime,
-  verificationStatusMeta,
+  getInvoiceDisplayStatus,
 } from '../utils/invoiceDisplay'
 
 const CHECK_TONE = {
@@ -49,6 +48,20 @@ export function ReportPage() {
   const [decisionNote, setDecisionNote] = useState('')
   const [reviewerReason, setReviewerReason] = useState('')
   const [busy, setBusy] = useState('')
+  const [previewError, setPreviewError] = useState(false)
+  const [prevId, setPrevId] = useState(id)
+
+  if (id !== prevId) {
+    setPrevId(id)
+    setInvoice(null)
+    setLoading(true)
+    setLoadError('')
+    setActionError('')
+    setDecisionNote('')
+    setReviewerReason('')
+    setBusy('')
+    setPreviewError(false)
+  }
 
   useEffect(() => {
     let active = true
@@ -56,6 +69,7 @@ export function ReportPage() {
       .then((data) => {
         if (!active) return
         setInvoice(data)
+        setPreviewError(false)
         setLoadError('')
       })
       .catch((err) => {
@@ -148,11 +162,21 @@ export function ReportPage() {
   const duplicateChecks = checks.filter((c) => c.category === 'duplicate')
   const quality = checks.filter((c) => c.category === 'extraction_quality')
 
-  const vMeta = verificationStatusMeta(invoice.verification_status)
+  const vMeta = getInvoiceDisplayStatus(invoice)
   const previewSrc =
-    invoice.mime_type === 'application/pdf' && (invoice.rendered_pages || []).length > 0
+    (invoice.rendered_pages || []).length > 0
       ? getInvoicePageUrl(invoice.id, 1)
       : getInvoiceFileUrl(invoice.id)
+  const approveBlockedReason =
+    invoice.review_status === 'approved'
+      ? 'Already approved.'
+      : invoice.processing_status === 'failed'
+        ? 'Extraction or processing failed.'
+        : invoice.processing_status === 'uploaded'
+          ? 'Run Gemini extraction before approval.'
+          : invoice.verification_status === 'duplicate'
+            ? 'Flagged as duplicate. Mark as needs review to reconsider.'
+            : ''
 
   const renderCheckList = (list, emptyText) => {
     if (!list.length) {
@@ -174,6 +198,11 @@ export function ReportPage() {
           <span className="font-body text-label-sm text-light-on-surface-variant">
             {chk.summary}
           </span>
+          {chk.status === 'FAIL' && (chk.expected_value || chk.actual_value) ? (
+            <span className="font-body text-label-sm text-light-error tabular-nums mt-0.5">
+              Expected: {chk.expected_value || '—'} · Actual: {chk.actual_value || '—'}
+            </span>
+          ) : null}
         </div>
         <StatusMarker
           tone={CHECK_TONE[chk.status] || 'pending'}
@@ -345,7 +374,7 @@ export function ReportPage() {
                       detail={ev.message}
                     />
                     <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums whitespace-nowrap">
-                      {formatShortTime(ev.created_at)}
+                      {formatDateTime(ev.created_at)}
                     </span>
                   </li>
                 ))}
@@ -374,11 +403,28 @@ export function ReportPage() {
           </div>
 
           <div className="rounded-md bg-light-surface-container-low p-gutter-sm max-h-72 overflow-auto flex items-start justify-center">
-            <img
-              src={previewSrc}
-              alt={`${invoice.original_filename} preview`}
-              className="w-full rounded-sm bg-light-surface-container-lowest border border-light-outline-variant document-sheet"
-            />
+            {previewError ? (
+              <div className="w-full py-gutter-md text-center flex flex-col gap-gutter-xs">
+                <span className="font-label text-label-sm text-light-on-surface">
+                  Preview unavailable
+                </span>
+                <a
+                  href={getInvoiceFileUrl(invoice.id)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-label text-label-sm text-light-primary hover:underline"
+                >
+                  Open original file
+                </a>
+              </div>
+            ) : (
+              <img
+                src={previewSrc}
+                alt={`${invoice.original_filename} preview`}
+                onError={() => setPreviewError(true)}
+                className="w-full rounded-sm bg-light-surface-container-lowest border border-light-outline-variant document-sheet"
+              />
+            )}
           </div>
 
           <div className="rounded-md bg-light-surface-container-low border border-light-outline-variant divide-y divide-light-outline-variant">
@@ -426,7 +472,8 @@ export function ReportPage() {
             <div className="flex flex-wrap items-center gap-gutter-sm">
               <button
                 type="button"
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || Boolean(approveBlockedReason)}
+                title={approveBlockedReason || undefined}
                 onClick={() => handleDecision('approve')}
                 className="flex-1 inline-flex items-center justify-center px-gutter-md py-gutter-sm rounded-md bg-light-primary text-light-on-primary font-label text-label-lg hover:bg-light-primary-container disabled:opacity-50 whitespace-nowrap"
               >
@@ -442,15 +489,31 @@ export function ReportPage() {
               </button>
             </div>
 
+            {approveBlockedReason ? (
+              <p className="font-body text-label-sm text-light-on-surface-variant">
+                Approval unavailable: {approveBlockedReason}
+              </p>
+            ) : null}
+
             <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
-              <button
-                type="button"
-                disabled={Boolean(busy)}
-                onClick={() => handleDecision('reject')}
-                className="font-label text-label-sm text-light-error hover:underline disabled:opacity-50"
-              >
-                Reject invoice
-              </button>
+              <div className="flex items-center gap-gutter-md">
+                <button
+                  type="button"
+                  disabled={Boolean(busy) || invoice.review_status === 'rejected'}
+                  onClick={() => handleDecision('reject')}
+                  className="font-label text-label-sm text-light-error hover:underline disabled:opacity-50"
+                >
+                  Reject invoice
+                </button>
+                <button
+                  type="button"
+                  disabled={Boolean(busy)}
+                  onClick={() => handleDecision('needs_review')}
+                  className="font-label text-label-sm text-warning hover:underline disabled:opacity-50"
+                >
+                  Needs review
+                </button>
+              </div>
               <Link
                 to={`/invoices/${invoice.id}/review`}
                 className="font-label text-label-sm text-light-on-surface-variant hover:text-light-on-surface"

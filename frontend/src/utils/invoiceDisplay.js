@@ -1,3 +1,20 @@
+const ZERO_DECIMAL_CURRENCIES = new Set(['JPY', 'KRW', 'VND', 'CLP', 'ISK'])
+
+export function parseServerDate(isoString) {
+  if (!isoString) return null
+  if (isoString instanceof Date) {
+    return Number.isNaN(isoString.getTime()) ? null : isoString
+  }
+  const raw = String(isoString).trim()
+  if (!raw) return null
+  // Backend stores naive UTC ISO strings in SQLite (no trailing 'Z' or offset).
+  // Append 'Z' so JavaScript parses them as UTC rather than local browser time.
+  const hasZone = /([Zz]|[+-]\d{2}:?\d{2})$/.test(raw)
+  const normalized = !hasZone && /^\d{4}-\d{2}-\d{2}T/.test(raw) ? `${raw}Z` : raw
+  const d = new Date(normalized)
+  return Number.isNaN(d.getTime()) ? null : d
+}
+
 export function formatMoney(value, currency = 'USD') {
   if (value === null || value === undefined || value === '') return '—'
   const num = Number(value)
@@ -5,22 +22,58 @@ export function formatMoney(value, currency = 'USD') {
 
   const code = String(currency || 'USD').toUpperCase()
   const isIso = /^[A-Z]{3}$/.test(code)
+  const zeroDec = ZERO_DECIMAL_CURRENCIES.has(code)
   try {
     return new Intl.NumberFormat('en-US', {
       style: isIso ? 'currency' : 'decimal',
       currency: isIso ? code : 'USD',
-      minimumFractionDigits: code === 'JPY' || code === 'KRW' ? 0 : 2,
-      maximumFractionDigits: code === 'JPY' || code === 'KRW' ? 0 : 2,
+      minimumFractionDigits: zeroDec ? 0 : 2,
+      maximumFractionDigits: zeroDec ? 0 : 2,
     }).format(num)
   } catch {
-    return `${num.toFixed(2)}${currency ? ` ${currency}` : ''}`
+    return `${num.toFixed(zeroDec ? 0 : 2)}${currency ? ` ${currency}` : ''}`
   }
+}
+
+export function parseLocalizedNumber(raw) {
+  const str = String(raw ?? '').trim()
+  if (!str) return null
+  const negative = (str.startsWith('(') && str.endsWith(')')) || str.startsWith('-')
+  const cleaned = str.replace(/[^\d.,]/g, '')
+  if (!cleaned || !/\d/.test(cleaned)) return NaN
+
+  let normalized = cleaned
+  if (cleaned.includes(',') && cleaned.includes('.')) {
+    normalized =
+      cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.')
+        ? cleaned.replace(/\./g, '').replace(',', '.')
+        : cleaned.replace(/,/g, '')
+  } else if (cleaned.includes(',')) {
+    const commaCount = (cleaned.match(/,/g) || []).length
+    normalized =
+      commaCount === 1 && /,\d{1,2}$/.test(cleaned)
+        ? cleaned.replace(',', '.')
+        : cleaned.replace(/,/g, '')
+  } else if ((cleaned.match(/\./g) || []).length > 1) {
+    normalized = cleaned.replace(/\./g, '')
+  }
+
+  const num = Number(normalized)
+  if (!Number.isFinite(num)) return NaN
+  return negative ? -num : num
+}
+
+export function escapeCsvCell(value) {
+  const raw = value === null || value === undefined ? '' : String(value)
+  // Neutralize spreadsheet formula injection (CWE-1236)
+  const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw
+  return `"${neutralized.replace(/"/g, '""')}"`
 }
 
 export function formatShortDate(isoString) {
   if (!isoString) return '—'
-  const d = new Date(isoString)
-  if (Number.isNaN(d.getTime())) return String(isoString)
+  const d = parseServerDate(isoString)
+  if (!d) return String(isoString)
   return d.toLocaleDateString('en-GB', {
     day: '2-digit',
     month: 'short',
@@ -30,8 +83,8 @@ export function formatShortDate(isoString) {
 
 export function formatShortTime(isoString) {
   if (!isoString) return '—'
-  const d = new Date(isoString)
-  if (Number.isNaN(d.getTime())) return String(isoString)
+  const d = parseServerDate(isoString)
+  if (!d) return String(isoString)
   return d.toLocaleTimeString('en-GB', {
     hour: '2-digit',
     minute: '2-digit',
@@ -40,16 +93,24 @@ export function formatShortTime(isoString) {
 
 export function formatDateTime(isoString) {
   if (!isoString) return '—'
-  const d = new Date(isoString)
-  if (Number.isNaN(d.getTime())) return String(isoString)
-  return `${formatShortDate(isoString)}, ${formatShortTime(isoString)}`
+  const d = parseServerDate(isoString)
+  if (!d) return String(isoString)
+  return `${formatShortDate(d)}, ${formatShortTime(d)}`
 }
 
 export function formatFileSize(bytes) {
-  const n = Number(bytes) || 0
+  const n = Number(bytes)
+  if (!Number.isFinite(n) || n <= 0) return '0 B'
   if (n < 1024) return `${n} B`
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+export function formatPageCount(pageCount) {
+  const n = Number(pageCount)
+  if (!Number.isFinite(n) || n <= 0) return '—'
+  return `${n} page${n === 1 ? '' : 's'}`
 }
 
 export function fileTypeLabel(mimeType, filename = '') {
@@ -58,6 +119,111 @@ export function fileTypeLabel(mimeType, filename = '') {
   if (mimeType === 'image/jpeg') return 'JPG'
   const ext = filename.split('.').pop()
   return ext ? ext.toUpperCase() : 'FILE'
+}
+
+function truncateText(value, maxLen = 72) {
+  if (!value) return ''
+  const text = String(value).replace(/\s+/g, ' ').trim()
+  if (text.length <= maxLen) return text
+  return `${text.slice(0, maxLen - 1)}…`
+}
+
+const STALE_PROCESSING_MS = 2 * 60 * 1000
+
+export function isStaleProcessing(invoice, thresholdMs = STALE_PROCESSING_MS) {
+  if (!invoice || invoice.processing_status !== 'processing') return false
+  const parsed = parseServerDate(invoice.updated_at || invoice.created_at)
+  if (!parsed) return true
+  return Date.now() - parsed.getTime() > thresholdMs
+}
+
+export function canRunExtraction(invoice) {
+  if (!invoice) return false
+  if (invoice.processing_status === 'uploaded') return true
+  if (invoice.processing_status === 'failed') return true
+  if (isStaleProcessing(invoice)) return true
+  return false
+}
+
+export function getInvoiceDisplayStatus(invoice) {
+  if (!invoice) {
+    return { tone: 'pending', label: 'Pending', detail: '' }
+  }
+
+  const processing = invoice.processing_status
+  const verification = invoice.verification_status
+  const review = (invoice.review_status || 'pending_review').replaceAll('_', ' ')
+
+  if (processing === 'failed') {
+    return {
+      tone: 'error',
+      label: 'Failed',
+      detail: truncateText(invoice.error_message) || 'Processing or extraction failed.',
+    }
+  }
+
+  if (processing === 'processing') {
+    if (isStaleProcessing(invoice)) {
+      return {
+        tone: 'warning',
+        label: 'Stalled',
+        detail: 'Previous extraction did not finish. Retry extraction.',
+      }
+    }
+    return {
+      tone: 'pending',
+      label: 'Processing',
+      detail: 'Extraction or preprocessing in progress…',
+    }
+  }
+
+  if (processing === 'uploaded') {
+    return {
+      tone: 'pending',
+      label: 'Uploaded',
+      detail: 'Ready for Gemini extraction.',
+    }
+  }
+
+  if (verification === 'duplicate') {
+    return {
+      tone: 'error',
+      label: 'Duplicate detected',
+      detail: invoice.duplicate_of_id
+        ? `Linked to invoice #${invoice.duplicate_of_id}.`
+        : 'Review duplicate match.',
+    }
+  }
+
+  if (verification === 'verified') {
+    return {
+      tone: 'verified',
+      label: 'Verified',
+      detail: `Review: ${review}`,
+    }
+  }
+
+  if (verification === 'needs_review') {
+    return {
+      tone: 'warning',
+      label: 'Needs review',
+      detail: `Review: ${review}`,
+    }
+  }
+
+  if (verification === 'failed') {
+    return {
+      tone: 'error',
+      label: 'Failed',
+      detail: truncateText(invoice.error_message) || 'Verification failed.',
+    }
+  }
+
+  return {
+    tone: 'pending',
+    label: 'Extracted',
+    detail: 'Ready for verification.',
+  }
 }
 
 export function verificationStatusMeta(status) {

@@ -13,9 +13,9 @@ class LineItemCorrection(BaseModel):
 
     id: int = Field(..., description="Existing invoice_line_items.id belonging to this invoice.")
     description: str | None = None
-    quantity: float | None = None
-    unit_price: float | None = None
-    amount: float | None = None
+    quantity: float | None = Field(default=None, allow_inf_nan=False)
+    unit_price: float | None = Field(default=None, allow_inf_nan=False)
+    amount: float | None = Field(default=None, allow_inf_nan=False)
 
 
 class InvoiceCorrectionRequest(BaseModel):
@@ -31,9 +31,9 @@ class InvoiceCorrectionRequest(BaseModel):
     due_date: str | None = None
     po_number: str | None = None
     currency: str | None = None
-    subtotal: float | None = None
-    tax: float | None = None
-    total: float | None = None
+    subtotal: float | None = Field(default=None, allow_inf_nan=False)
+    tax: float | None = Field(default=None, allow_inf_nan=False)
+    total: float | None = Field(default=None, allow_inf_nan=False)
     line_items: list[LineItemCorrection] | None = None
     reviewer: str = Field(default="clerk", min_length=1, max_length=120)
     note: str | None = Field(default=None, max_length=1000)

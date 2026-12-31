@@ -188,30 +188,39 @@ def _check_arithmetic(invoice: Invoice, currency: str | None) -> list[Verificati
     # 3. Tax breakdown sum == tax total
     tax_total = parse_decimal_amount(_effective(invoice, "tax"))
     tax_breakdown = invoice.extracted_tax_breakdown or []
-    breakdown_amounts = [
-        parse_decimal_amount(entry.get("amount"))
-        for entry in tax_breakdown
-        if isinstance(entry, dict)
-    ]
-    if tax_total is not None and breakdown_amounts and all(a is not None for a in breakdown_amounts):
-        breakdown_sum = sum((a for a in breakdown_amounts if a is not None), Decimal("0"))
-        diff = abs(breakdown_sum - tax_total)
-        ok = diff <= tol
-        checks.append(
-            VerificationCheckItem(
-                category="arithmetic",
-                check_name="tax_breakdown_sum_eq_tax_total",
-                status="PASS" if ok else "FAIL",
-                summary=(
-                    f"Tax breakdown sum ({format_amount(breakdown_sum, currency)}) matches tax total ({format_amount(tax_total, currency)})."
-                    if ok
-                    else f"Tax breakdown sum ({format_amount(breakdown_sum, currency)}) differs from tax total ({format_amount(tax_total, currency)}) by {format_amount(diff, currency)}."
-                ),
-                expected_value=format_amount(breakdown_sum, currency),
-                actual_value=format_amount(tax_total, currency),
-                details={"components": len(breakdown_amounts), "tolerance": str(tol)},
+    breakdown_entries = [entry for entry in tax_breakdown if isinstance(entry, dict)]
+    breakdown_amounts = [parse_decimal_amount(entry.get("amount")) for entry in breakdown_entries]
+    if tax_total is not None and breakdown_entries:
+        if all(a is not None for a in breakdown_amounts):
+            breakdown_sum = sum((a for a in breakdown_amounts if a is not None), Decimal("0"))
+            diff = abs(breakdown_sum - tax_total)
+            ok = diff <= tol
+            checks.append(
+                VerificationCheckItem(
+                    category="arithmetic",
+                    check_name="tax_breakdown_sum_eq_tax_total",
+                    status="PASS" if ok else "FAIL",
+                    summary=(
+                        f"Tax breakdown sum ({format_amount(breakdown_sum, currency)}) matches tax total ({format_amount(tax_total, currency)})."
+                        if ok
+                        else f"Tax breakdown sum ({format_amount(breakdown_sum, currency)}) differs from tax total ({format_amount(tax_total, currency)}) by {format_amount(diff, currency)}."
+                    ),
+                    expected_value=format_amount(breakdown_sum, currency),
+                    actual_value=format_amount(tax_total, currency),
+                    details={"components": len(breakdown_amounts), "tolerance": str(tol)},
+                )
             )
-        )
+        else:
+            checks.append(
+                VerificationCheckItem(
+                    category="arithmetic",
+                    check_name="tax_breakdown_sum_eq_tax_total",
+                    status="FAIL",
+                    summary="One or more tax breakdown entries are missing numeric amounts and require human review.",
+                    actual_value=format_amount(tax_total, currency),
+                    details={"components": len(breakdown_entries)},
+                )
+            )
     else:
         checks.append(
             VerificationCheckItem(
@@ -244,6 +253,24 @@ def _check_arithmetic(invoice: Invoice, currency: str | None) -> list[Verificati
                 details={"tolerance": str(tol), "difference": format_amount(diff, currency)},
             )
         )
+    elif subtotal is not None and tax_total is None and grand_total is not None:
+        diff = abs(subtotal - grand_total)
+        ok = diff <= tol
+        checks.append(
+            VerificationCheckItem(
+                category="arithmetic",
+                check_name="subtotal_plus_tax_eq_grand_total",
+                status="PASS" if ok else "FAIL",
+                summary=(
+                    f"Subtotal ({format_amount(subtotal, currency)}) matches grand total ({format_amount(grand_total, currency)}) with no tax printed."
+                    if ok
+                    else f"Tax total is missing, and subtotal ({format_amount(subtotal, currency)}) differs from grand total ({format_amount(grand_total, currency)}) by {format_amount(diff, currency)}."
+                ),
+                expected_value=format_amount(subtotal, currency),
+                actual_value=format_amount(grand_total, currency),
+                details={"tolerance": str(tol), "difference": format_amount(diff, currency), "tax_missing": True},
+            )
+        )
     else:
         checks.append(
             VerificationCheckItem(
@@ -259,18 +286,20 @@ def _check_arithmetic(invoice: Invoice, currency: str | None) -> list[Verificati
     raw_amount_due = doc_meta.get("amount_due")
     amount_due = parse_decimal_amount(raw_amount_due)
     if amount_due is not None and grand_total is not None:
-        ok = amount_due <= grand_total + tol
+        ok = amount_due <= grand_total + tol and (
+            doc_meta.get("document_type") == "credit_note" or amount_due >= Decimal("0")
+        )
         checks.append(
             VerificationCheckItem(
                 category="arithmetic",
                 check_name="amount_due_vs_total",
                 status="PASS" if ok else "FAIL",
                 summary=(
-                    f"Amount due ({format_amount(amount_due, currency)}) does not exceed grand total ({format_amount(grand_total, currency)})."
+                    f"Amount due ({format_amount(amount_due, currency)}) is valid relative to grand total ({format_amount(grand_total, currency)})."
                     if ok
-                    else f"Amount due ({format_amount(amount_due, currency)}) exceeds grand total ({format_amount(grand_total, currency)})."
+                    else f"Amount due ({format_amount(amount_due, currency)}) is invalid relative to grand total ({format_amount(grand_total, currency)})."
                 ),
-                expected_value=f"<= {format_amount(grand_total, currency)}",
+                expected_value=f"0 <= due <= {format_amount(grand_total, currency)}",
                 actual_value=format_amount(amount_due, currency),
             )
         )
@@ -283,6 +312,41 @@ def _check_arithmetic(invoice: Invoice, currency: str | None) -> list[Verificati
                 summary="No separate amount_due field present to compare with grand total.",
             )
         )
+
+    # 6. Negative-value guard (credit notes are exempt)
+    if doc_meta.get("document_type") != "credit_note":
+        neg_fields: list[str] = []
+        for label, dec in (
+            ("subtotal", subtotal),
+            ("tax_total", tax_total),
+            ("grand_total", grand_total),
+        ):
+            if dec is not None and dec < Decimal("0"):
+                neg_fields.append(label)
+        for idx, item in enumerate(invoice.line_items, start=1):
+            for lf in ("quantity", "unit_price", "amount"):
+                dec = parse_decimal_amount(_effective_line(item, lf))
+                if dec is not None and dec < Decimal("0"):
+                    neg_fields.append(f"line_{idx}.{lf}")
+        if neg_fields:
+            checks.append(
+                VerificationCheckItem(
+                    category="arithmetic",
+                    check_name="negative_amounts_check",
+                    status="FAIL",
+                    summary=f"Unexpected negative value(s) detected on non-credit-note invoice: {', '.join(neg_fields)}.",
+                    details={"fields": neg_fields},
+                )
+            )
+        else:
+            checks.append(
+                VerificationCheckItem(
+                    category="arithmetic",
+                    check_name="negative_amounts_check",
+                    status="PASS",
+                    summary="No unexpected negative quantities, prices, or totals detected.",
+                )
+            )
 
     return checks
 
@@ -560,10 +624,13 @@ def _check_duplicates(
             )
             continue
 
-        # Tier 3: Same vendor + same grand total + close invoice date (possible match only)
+        # Tier 3: Same vendor + same grand total + compatible currency + close invoice date
+        other_currency = detect_currency_code(_effective(other, "currency"))
+        currency_compatible = (not currency or not other_currency or currency == other_currency)
         if (
             norm_vendor
             and norm_vendor == other_norm_vendor
+            and currency_compatible
             and inv_total is not None
             and other_total is not None
             and abs(inv_total - other_total) <= tol
@@ -670,6 +737,15 @@ def _check_extraction_quality(invoice: Invoice) -> list[VerificationCheckItem]:
             ev = meta.get("evidence")
             if not isinstance(ev, dict) or not ev.get("page") or not ev.get("excerpt"):
                 missing_evidence.append(key)
+
+    # Also check line-item extraction confidence and status (skipping human-corrected lines)
+    for idx, item in enumerate(invoice.line_items, start=1):
+        if item.field_status == "corrected" or item.was_edited:
+            continue
+        if item.confidence is not None and item.confidence < LOW_CONFIDENCE_THRESHOLD:
+            low_conf.append({"field": f"line_item_{idx}", "confidence": item.confidence})
+        if item.field_status in ("uncertain", "unreadable"):
+            uncertain.append(f"line_item_{idx}")
 
     checks.append(
         VerificationCheckItem(

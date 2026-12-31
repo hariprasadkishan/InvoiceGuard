@@ -5,11 +5,13 @@ import { extractInvoice, uploadInvoice } from '../api/client'
 import { useInvoices } from '../context/InvoiceContext'
 import { StatusMarker } from '../components/StatusMarker'
 import {
+  canRunExtraction,
   displayVendorName,
   fileTypeLabel,
   formatDateTime,
   formatFileSize,
-  verificationStatusMeta,
+  formatPageCount,
+  getInvoiceDisplayStatus,
 } from '../utils/invoiceDisplay'
 
 const ALLOWED_EXTENSIONS = new Set(['pdf', 'png', 'jpg', 'jpeg'])
@@ -73,6 +75,7 @@ export function UploadPage() {
   const handleRunExtraction = async (invoiceId) => {
     if (extractingId !== null) return
     setExtractError('')
+    setUploadError('')
     setExtractingId(invoiceId)
     try {
       await extractInvoice(invoiceId)
@@ -80,6 +83,10 @@ export function UploadPage() {
       navigate(`/invoices/${invoiceId}/review`)
     } catch (err) {
       setExtractError(err?.message || 'Gemini extraction failed.')
+      if (uploadResult && uploadResult.invoice_id !== invoiceId) {
+        setUploadResult(null)
+      }
+      await refresh()
     } finally {
       setExtractingId(null)
     }
@@ -178,7 +185,9 @@ export function UploadPage() {
                 />
               </div>
               <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
-                {uploadProgress}% uploaded
+                {uploadProgress >= 100
+                  ? 'Processing document on server…'
+                  : `${uploadProgress}% uploaded`}
               </span>
             </div>
           ) : (
@@ -230,7 +239,9 @@ export function UploadPage() {
               <p className="font-body text-body-md">{uploadResult.message}</p>
               <span className="font-body text-label-sm tabular-nums">
                 Invoice #{uploadResult.invoice_id} · {uploadResult.filename} ·{' '}
-                {uploadResult.page_count} page{uploadResult.page_count === 1 ? '' : 's'}
+                {fileTypeLabel(uploadResult.file_type, uploadResult.filename)} ·{' '}
+                {formatFileSize(uploadResult.file_size_bytes)} ·{' '}
+                {formatPageCount(uploadResult.page_count)}
                 {uploadResult.file_type === 'application/pdf'
                   ? uploadResult.has_embedded_text
                     ? ' · Embedded text extracted'
@@ -240,16 +251,21 @@ export function UploadPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-gutter-sm">
-              <button
-                type="button"
-                disabled={extractingId !== null}
-                onClick={() => handleRunExtraction(uploadResult.invoice_id)}
-                className="inline-flex items-center px-gutter-md py-gutter-xs rounded-md bg-light-primary text-light-on-primary hover:bg-light-primary-container disabled:opacity-50 font-label text-label-lg transition-colors duration-state-change ease-state-change whitespace-nowrap"
-              >
-                {extractingId === uploadResult.invoice_id
-                  ? 'Running extraction…'
-                  : 'Run Gemini extraction'}
-              </button>
+              {uploadResult.processing_status === 'uploaded' ||
+              uploadResult.processing_status === 'failed' ? (
+                <button
+                  type="button"
+                  disabled={extractingId !== null}
+                  onClick={() => handleRunExtraction(uploadResult.invoice_id)}
+                  className="inline-flex items-center px-gutter-md py-gutter-xs rounded-md bg-light-primary text-light-on-primary hover:bg-light-primary-container disabled:opacity-50 font-label text-label-lg transition-colors duration-state-change ease-state-change whitespace-nowrap"
+                >
+                  {extractingId === uploadResult.invoice_id
+                    ? 'Running extraction…'
+                    : uploadResult.processing_status === 'failed'
+                      ? 'Retry Gemini extraction'
+                      : 'Run Gemini extraction'}
+                </button>
+              ) : null}
               <Link
                 to={`/invoices/${uploadResult.invoice_id}/review`}
                 className="inline-flex items-center px-gutter-md py-gutter-xs rounded-md bg-light-surface-container-highest border border-light-outline-variant text-light-on-surface hover:bg-light-surface-container font-label text-label-lg transition-colors duration-state-change ease-state-change whitespace-nowrap"
@@ -285,8 +301,20 @@ export function UploadPage() {
         ) : (
           <ul className="divide-y divide-light-outline-variant">
             {invoices.slice(0, 10).map((inv) => {
-              const vMeta = verificationStatusMeta(inv.verification_status)
-              const canExtract = inv.processing_status === 'uploaded' || inv.processing_status === 'failed'
+              const isExtractingThis = extractingId === inv.id
+              const statusMeta = isExtractingThis
+                ? {
+                    tone: 'pending',
+                    label: 'Extracting',
+                    detail: 'Running Gemini extraction…',
+                  }
+                : getInvoiceDisplayStatus(inv)
+              const canExtract = canRunExtraction(inv)
+              const extractLabel = isExtractingThis
+                ? 'Extracting…'
+                : inv.processing_status === 'uploaded'
+                  ? 'Extract'
+                  : 'Retry'
               return (
                 <li
                   key={inv.id}
@@ -301,7 +329,7 @@ export function UploadPage() {
                       <span aria-hidden="true">·</span>
                       <span>
                         {fileTypeLabel(inv.mime_type, inv.original_filename)} ·{' '}
-                        {formatFileSize(inv.file_size_bytes)}
+                        {formatFileSize(inv.file_size_bytes)} · {formatPageCount(inv.page_count)}
                       </span>
                       <span aria-hidden="true">·</span>
                       <span>{formatDateTime(inv.created_at)}</span>
@@ -309,21 +337,9 @@ export function UploadPage() {
                   </div>
                   <div className="flex flex-wrap items-center gap-gutter-sm">
                     <StatusMarker
-                      tone={inv.processing_status === 'failed' ? 'error' : vMeta.tone}
-                      label={
-                        inv.processing_status === 'failed'
-                          ? 'Failed'
-                          : inv.processing_status === 'uploaded'
-                            ? 'Uploaded'
-                            : vMeta.label
-                      }
-                      detail={
-                        inv.processing_status === 'uploaded'
-                          ? 'Ready for Gemini extraction.'
-                          : inv.processing_status === 'failed'
-                            ? 'Needs attention.'
-                            : `Review: ${inv.review_status.replaceAll('_', ' ')}`
-                      }
+                      tone={statusMeta.tone}
+                      label={statusMeta.label}
+                      detail={statusMeta.detail}
                     />
                     {canExtract ? (
                       <button
@@ -332,7 +348,7 @@ export function UploadPage() {
                         onClick={() => handleRunExtraction(inv.id)}
                         className="inline-flex items-center justify-center px-gutter-sm py-gutter-xs rounded-md bg-light-primary text-light-on-primary hover:bg-light-primary-container disabled:opacity-50 font-label text-label-sm transition-colors duration-state-change ease-state-change whitespace-nowrap"
                       >
-                        {extractingId === inv.id ? 'Extracting…' : 'Extract'}
+                        {extractLabel}
                       </button>
                     ) : null}
                     <Link

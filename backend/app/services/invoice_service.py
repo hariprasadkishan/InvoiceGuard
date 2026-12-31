@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 from sqlalchemy import delete, func, or_, select
@@ -20,13 +21,17 @@ from ..schemas.review import InvoiceCorrectionRequest, ReviewDecisionRequest
 from ..schemas.verification import VerificationReportResponse
 from .document_processor import DocumentProcessingError, process_image, process_pdf
 from .file_validation import save_hashed_file, validate_upload_bytes
-from .xai_extractor import (
+from .gemini_extractor import (
     PROMPT_VERSION,
     ExtractionError,
-    XAIRunner,
-    extract_invoice_with_xai,
+    GeminiRunner,
+    extract_invoice_with_gemini,
+    scrub_secret,
 )
 from .verification_engine import run_deterministic_verification
+
+_IN_FLIGHT_EXTRACTIONS: set[int] = set()
+_IN_FLIGHT_LOCK = Lock()
 
 
 def get_invoice_by_hash(db: Session, file_hash: str) -> Invoice | None:
@@ -112,21 +117,19 @@ def ingest_uploaded_invoice(
             processed = process_image(
                 image_bytes=data,
                 expected_mime=validated.mime_type,
+                file_hash=validated.sha256_hash,
+                rendered_pages_dir=settings.rendered_pages_dir,
+                backend_root=BACKEND_ROOT,
             )
-    except DocumentProcessingError as exc:
-        invoice.processing_status = "failed"
-        invoice.error_message = str(exc)
-        db.add(
-            VerificationEvent(
-                invoice_id=invoice.id,
-                event_type="failed",
-                actor="system",
-                status_label="Failed",
-                message=str(exc),
-            )
-        )
+    except DocumentProcessingError:
+        # Remove the provisional invoice record and unverified file on disk so
+        # corrupt/password-protected uploads do not block future retries.
+        db.delete(invoice)
         db.commit()
-        db.refresh(invoice)
+        try:
+            stored_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         raise
 
     invoice.page_count = processed.page_count
@@ -174,235 +177,303 @@ def run_invoice_extraction(
     db: Session,
     invoice_id: int,
     *,
-    runner: XAIRunner | None = None,
+    runner: GeminiRunner | None = None,
 ) -> tuple[Invoice, ExtractionRun, dict[str, Any]]:
-    """Run xAI Grok extraction for an uploaded invoice and persist audit + extracted fields.
+    """Run Gemini AI extraction for an uploaded invoice and persist audit + extracted fields.
 
+    - Guards against duplicate simultaneous extraction calls for the same invoice (HTTP 409).
     - Stores every attempt (including failures & raw AI responses) in extraction_runs.
+    - Guarantees an invoice never remains stuck in 'processing' if an error occurs.
     - Preserves human-corrected values (corrected_*) completely untouched.
     - Does NOT perform or trust arithmetic verification (handled in a separate milestone).
     """
-    invoice = get_invoice_by_id(db, invoice_id)
-    if invoice is None:
-        raise LookupError(f"Invoice {invoice_id} not found.")
-
-    prev_attempts = [r.attempt_number for r in invoice.extraction_runs]
-    next_attempt = max(prev_attempts, default=0) + 1
-
-    invoice.processing_status = "processing"
-    db.commit()
-
-    stored_path = _resolve_backend_path(invoice.stored_path)
-    rendered_paths = [
-        resolved
-        for p in (invoice.rendered_pages or [])
-        if (resolved := _resolve_backend_path(p)) is not None
-    ]
+    with _IN_FLIGHT_LOCK:
+        if invoice_id in _IN_FLIGHT_EXTRACTIONS:
+            raise ReviewConflictError(
+                f"Extraction is already running for invoice #{invoice_id}. Please wait for it to finish."
+            )
+        _IN_FLIGHT_EXTRACTIONS.add(invoice_id)
 
     try:
-        result = extract_invoice_with_xai(
-            settings=settings,
-            stored_path=stored_path,
-            mime_type=invoice.mime_type,
-            has_embedded_text=invoice.has_embedded_text,
-            embedded_text=invoice.embedded_text,
-            rendered_pages=rendered_paths,
-            runner=runner,
-        )
-    except ExtractionError as exc:
-        failed_run = ExtractionRun(
+        invoice = get_invoice_by_id(db, invoice_id)
+        if invoice is None:
+            raise LookupError(f"Invoice {invoice_id} not found.")
+
+        prev_attempts = [r.attempt_number for r in invoice.extraction_runs]
+        next_attempt = max(prev_attempts, default=0) + 1
+
+        invoice.processing_status = "processing"
+        invoice.error_message = None
+        invoice.updated_at = utcnow()
+        db.commit()
+
+        stored_path = _resolve_backend_path(invoice.stored_path)
+        rendered_paths = [
+            resolved
+            for p in (invoice.rendered_pages or [])
+            if (resolved := _resolve_backend_path(p)) is not None
+        ]
+
+        try:
+            result = extract_invoice_with_gemini(
+                settings=settings,
+                stored_path=stored_path,
+                mime_type=invoice.mime_type,
+                has_embedded_text=invoice.has_embedded_text,
+                embedded_text=invoice.embedded_text,
+                rendered_pages=rendered_paths,
+                runner=runner,
+            )
+        except ExtractionError as exc:
+            failed_run = ExtractionRun(
+                invoice_id=invoice.id,
+                attempt_number=next_attempt,
+                provider="gemini",
+                model_name=settings.gemini_model,
+                status=exc.run_status,
+                prompt_version=PROMPT_VERSION,
+                raw_response=exc.raw_response,
+                latency_ms=exc.latency_ms,
+                token_usage=exc.token_usage,
+                error_message=str(exc),
+                is_active=False,
+            )
+            db.add(failed_run)
+            invoice.processing_status = "failed"
+            invoice.error_message = str(exc)
+            invoice.updated_at = utcnow()
+            db.add(
+                VerificationEvent(
+                    invoice_id=invoice.id,
+                    event_type="failed",
+                    actor="system",
+                    status_label="Extraction failed",
+                    message=str(exc),
+                    event_metadata={"attempt_number": next_attempt, "run_status": exc.run_status},
+                )
+            )
+            db.commit()
+            raise
+        except Exception as exc:
+            safe_msg = scrub_secret(
+                f"Unexpected extraction failure ({type(exc).__name__}): {str(exc)[:300]}",
+                settings.gemini_api_key,
+            )
+            db.rollback()
+            invoice = get_invoice_by_id(db, invoice_id)
+            if invoice is not None:
+                db.add(
+                    ExtractionRun(
+                        invoice_id=invoice.id,
+                        attempt_number=next_attempt,
+                        provider="gemini",
+                        model_name=settings.gemini_model,
+                        status="failed",
+                        prompt_version=PROMPT_VERSION,
+                        error_message=safe_msg,
+                        is_active=False,
+                    )
+                )
+                invoice.processing_status = "failed"
+                invoice.error_message = safe_msg
+                invoice.updated_at = utcnow()
+                db.add(
+                    VerificationEvent(
+                        invoice_id=invoice.id,
+                        event_type="failed",
+                        actor="system",
+                        status_label="Extraction failed",
+                        message=safe_msg,
+                        event_metadata={"attempt_number": next_attempt, "run_status": "failed"},
+                    )
+                )
+                db.commit()
+            raise ExtractionError(safe_msg, status_code=502, run_status="failed") from exc
+
+        # Mark previous extraction runs inactive while keeping them for full audit history
+        for old_run in invoice.extraction_runs:
+            old_run.is_active = False
+
+        parsed = result.parsed
+        run = ExtractionRun(
             invoice_id=invoice.id,
             attempt_number=next_attempt,
-            provider="xai",
-            model_name=settings.xai_model,
-            status=exc.run_status,
-            prompt_version=PROMPT_VERSION,
-            raw_response=exc.raw_response,
-            latency_ms=exc.latency_ms,
-            token_usage=exc.token_usage,
-            error_message=str(exc),
-            is_active=False,
+            provider=result.provider,
+            model_name=result.model_name,
+            status="succeeded",
+            prompt_version=result.prompt_version,
+            raw_response=result.raw_response,
+            parsed_payload=parsed.model_dump(),
+            confidence_summary=result.confidence_summary,
+            latency_ms=result.latency_ms,
+            token_usage=result.token_usage,
+            error_message=None,
+            is_active=True,
         )
-        db.add(failed_run)
-        invoice.processing_status = "failed"
-        invoice.error_message = str(exc)
+        db.add(run)
+        db.flush()
+
+        # Store original AI-extracted values ONLY (never overwrite corrected_* columns)
+        invoice.extracted_vendor_name = parsed.vendor_name.value
+        invoice.extracted_vendor_address = parsed.vendor_address.value
+        invoice.extracted_vendor_tax_id = parsed.vendor_tax_id.value
+        invoice.extracted_invoice_number = parsed.invoice_number.value
+        invoice.extracted_invoice_date = parsed.invoice_date.value
+        invoice.extracted_due_date = parsed.due_date.value
+        invoice.extracted_po_number = parsed.po_number.value
+        invoice.extracted_currency = parsed.currency.value
+        invoice.extracted_subtotal = parsed.subtotal.value
+        invoice.extracted_tax = parsed.tax_total.value
+        invoice.extracted_tax_breakdown = [t.model_dump() for t in parsed.tax_breakdown]
+        invoice.extracted_total = parsed.grand_total.value
+
+        previous_field_statuses = dict(invoice.field_statuses or {})
+        field_statuses = {
+            "vendor_name": _field_meta(parsed.vendor_name),
+            "vendor_address": _field_meta(parsed.vendor_address),
+            "vendor_tax_id": _field_meta(parsed.vendor_tax_id),
+            "invoice_number": _field_meta(parsed.invoice_number),
+            "invoice_date": _field_meta(parsed.invoice_date),
+            "due_date": _field_meta(parsed.due_date),
+            "po_number": _field_meta(parsed.po_number),
+            "currency": _field_meta(parsed.currency),
+            "subtotal": _field_meta(parsed.subtotal),
+            "tax_total": _field_meta(parsed.tax_total),
+            "grand_total": _field_meta(parsed.grand_total),
+            "_document": {
+                "document_type": parsed.document_type,
+                "unreadable_document": parsed.unreadable_document,
+                "notes": parsed.notes,
+            },
+        }
+        # Preserve human-corrected field badges & audit metadata across re-extraction
+        for key, prev_meta in previous_field_statuses.items():
+            if (
+                key != "_document"
+                and isinstance(prev_meta, dict)
+                and prev_meta.get("status") == "corrected"
+            ):
+                field_statuses[key] = prev_meta
+        invoice.field_statuses = field_statuses
+        invoice.extracted_at = utcnow()
+        invoice.updated_at = utcnow()
+        invoice.error_message = None
+
+        if parsed.unreadable_document:
+            invoice.processing_status = "completed"
+            invoice.verification_status = "needs_review"
+        else:
+            invoice.processing_status = "completed"
+            has_uncertain = any(
+                getattr(parsed, key).status in ("missing", "uncertain", "unreadable")
+                for key in ("vendor_name", "invoice_number", "invoice_date", "currency", "grand_total")
+            )
+            # Re-extraction changes underlying extracted values, so prior verified/duplicate
+            # status must be re-verified rather than left stale.
+            invoice.verification_status = "needs_review" if has_uncertain else "pending"
+
+        # Replace only non-edited extracted line items to preserve human corrections
+        # and avoid duplicating line orders that already have a human-edited row.
+        edited_orders = {
+            item.line_order for item in invoice.line_items if item.was_edited
+        }
+        db.execute(
+            delete(InvoiceLineItem).where(
+                InvoiceLineItem.invoice_id == invoice.id,
+                InvoiceLineItem.was_edited.is_(False),
+            )
+        )
+        for idx, item in enumerate(parsed.line_items):
+            if idx in edited_orders:
+                continue
+            statuses = {
+                item.description.status,
+                item.quantity.status,
+                item.unit_price.status,
+                item.line_total.status,
+            }
+            if "unreadable" in statuses:
+                line_status = "unreadable"
+            elif "uncertain" in statuses or "missing" in statuses:
+                line_status = "uncertain"
+            else:
+                line_status = "extracted"
+
+            confs = [
+                c
+                for c in (
+                    item.description.confidence,
+                    item.quantity.confidence,
+                    item.unit_price.confidence,
+                    item.line_total.confidence,
+                )
+                if c is not None
+            ]
+            avg_conf = round(sum(confs) / len(confs), 4) if confs else None
+
+            evidence = {
+                "description": item.description.evidence.model_dump() if item.description.evidence else None,
+                "quantity": item.quantity.evidence.model_dump() if item.quantity.evidence else None,
+                "unit_price": item.unit_price.evidence.model_dump() if item.unit_price.evidence else None,
+                "line_total": item.line_total.evidence.model_dump() if item.line_total.evidence else None,
+            }
+
+            db.add(
+                InvoiceLineItem(
+                    invoice_id=invoice.id,
+                    line_order=idx,
+                    extracted_description=item.description.value,
+                    extracted_quantity=item.quantity.value,
+                    extracted_unit_price=item.unit_price.value,
+                    extracted_amount=item.line_total.value,
+                    field_status=line_status,
+                    confidence=avg_conf,
+                    evidence=evidence,
+                    was_edited=False,
+                )
+            )
+
+        event_message = (
+            f"AI extraction completed (attempt #{next_attempt}), document flagged as unreadable."
+            if parsed.unreadable_document
+            else f"AI extraction completed (attempt #{next_attempt}, {len(parsed.line_items)} line item(s))."
+        )
         db.add(
             VerificationEvent(
                 invoice_id=invoice.id,
-                event_type="failed",
+                event_type="extracted",
                 actor="system",
-                status_label="Extraction failed",
-                message=str(exc),
-                event_metadata={"attempt_number": next_attempt, "run_status": exc.run_status},
+                status_label="Needs review" if parsed.unreadable_document else "Extracted",
+                message=event_message,
+                event_metadata={
+                    "extraction_run_id": run.id,
+                    "model_name": result.model_name,
+                    "unreadable_document": parsed.unreadable_document,
+                },
             )
         )
         db.commit()
-        raise
+        db.refresh(invoice)
+        db.refresh(run)
 
-    # Mark previous extraction runs inactive while keeping them for full audit history
-    for old_run in invoice.extraction_runs:
-        old_run.is_active = False
-
-    parsed = result.parsed
-    run = ExtractionRun(
-        invoice_id=invoice.id,
-        attempt_number=next_attempt,
-        provider=result.provider,
-        model_name=result.model_name,
-        status="succeeded",
-        prompt_version=result.prompt_version,
-        raw_response=result.raw_response,
-        parsed_payload=parsed.model_dump(),
-        confidence_summary=result.confidence_summary,
-        latency_ms=result.latency_ms,
-        token_usage=result.token_usage,
-        error_message=None,
-        is_active=True,
-    )
-    db.add(run)
-    db.flush()
-
-    # Store original AI-extracted values ONLY (never overwrite corrected_* columns)
-    invoice.extracted_vendor_name = parsed.vendor_name.value
-    invoice.extracted_vendor_address = parsed.vendor_address.value
-    invoice.extracted_vendor_tax_id = parsed.vendor_tax_id.value
-    invoice.extracted_invoice_number = parsed.invoice_number.value
-    invoice.extracted_invoice_date = parsed.invoice_date.value
-    invoice.extracted_due_date = parsed.due_date.value
-    invoice.extracted_po_number = parsed.po_number.value
-    invoice.extracted_currency = parsed.currency.value
-    invoice.extracted_subtotal = parsed.subtotal.value
-    invoice.extracted_tax = parsed.tax_total.value
-    invoice.extracted_tax_breakdown = [t.model_dump() for t in parsed.tax_breakdown]
-    invoice.extracted_total = parsed.grand_total.value
-
-    field_statuses = {
-        "vendor_name": _field_meta(parsed.vendor_name),
-        "vendor_address": _field_meta(parsed.vendor_address),
-        "vendor_tax_id": _field_meta(parsed.vendor_tax_id),
-        "invoice_number": _field_meta(parsed.invoice_number),
-        "invoice_date": _field_meta(parsed.invoice_date),
-        "due_date": _field_meta(parsed.due_date),
-        "po_number": _field_meta(parsed.po_number),
-        "currency": _field_meta(parsed.currency),
-        "subtotal": _field_meta(parsed.subtotal),
-        "tax_total": _field_meta(parsed.tax_total),
-        "grand_total": _field_meta(parsed.grand_total),
-        "_document": {
-            "document_type": parsed.document_type,
-            "unreadable_document": parsed.unreadable_document,
-            "notes": parsed.notes,
-        },
-    }
-    invoice.field_statuses = field_statuses
-    invoice.extracted_at = utcnow()
-    invoice.error_message = None
-
-    if parsed.unreadable_document:
-        invoice.processing_status = "completed"
-        invoice.verification_status = "needs_review"
-    else:
-        invoice.processing_status = "completed"
-        if invoice.verification_status == "pending":
-            has_uncertain = any(
-                getattr(parsed, key).status in ("missing", "uncertain", "unreadable")
-                for key in ("vendor_name", "invoice_number", "invoice_date", "grand_total")
-            )
-            invoice.verification_status = "needs_review" if has_uncertain else "pending"
-
-    # Replace only non-edited extracted line items to preserve human corrections
-    db.execute(
-        delete(InvoiceLineItem).where(
-            InvoiceLineItem.invoice_id == invoice.id,
-            InvoiceLineItem.was_edited.is_(False),
-        )
-    )
-    for idx, item in enumerate(parsed.line_items):
-        statuses = {
-            item.description.status,
-            item.quantity.status,
-            item.unit_price.status,
-            item.line_total.status,
+        extracted_summary = {
+            "vendor_name": parsed.vendor_name.model_dump(),
+            "vendor_address": parsed.vendor_address.model_dump(),
+            "vendor_tax_id": parsed.vendor_tax_id.model_dump(),
+            "invoice_number": parsed.invoice_number.model_dump(),
+            "invoice_date": parsed.invoice_date.model_dump(),
+            "due_date": parsed.due_date.model_dump(),
+            "po_number": parsed.po_number.model_dump(),
+            "currency": parsed.currency.model_dump(),
+            "subtotal": parsed.subtotal.model_dump(),
+            "tax_total": parsed.tax_total.model_dump(),
+            "grand_total": parsed.grand_total.model_dump(),
+            "line_items": [li.model_dump() for li in parsed.line_items],
         }
-        if "unreadable" in statuses:
-            line_status = "unreadable"
-        elif "uncertain" in statuses or "missing" in statuses:
-            line_status = "uncertain"
-        else:
-            line_status = "extracted"
-
-        confs = [
-            c
-            for c in (
-                item.description.confidence,
-                item.quantity.confidence,
-                item.unit_price.confidence,
-                item.line_total.confidence,
-            )
-            if c is not None
-        ]
-        avg_conf = round(sum(confs) / len(confs), 4) if confs else None
-
-        evidence = {
-            "description": item.description.evidence.model_dump() if item.description.evidence else None,
-            "quantity": item.quantity.evidence.model_dump() if item.quantity.evidence else None,
-            "unit_price": item.unit_price.evidence.model_dump() if item.unit_price.evidence else None,
-            "line_total": item.line_total.evidence.model_dump() if item.line_total.evidence else None,
-        }
-
-        db.add(
-            InvoiceLineItem(
-                invoice_id=invoice.id,
-                line_order=idx,
-                extracted_description=item.description.value,
-                extracted_quantity=item.quantity.value,
-                extracted_unit_price=item.unit_price.value,
-                extracted_amount=item.line_total.value,
-                field_status=line_status,
-                confidence=avg_conf,
-                evidence=evidence,
-                was_edited=False,
-            )
-        )
-
-    event_message = (
-        f"AI extraction completed (attempt #{next_attempt}), document flagged as unreadable."
-        if parsed.unreadable_document
-        else f"AI extraction completed (attempt #{next_attempt}, {len(parsed.line_items)} line item(s))."
-    )
-    db.add(
-        VerificationEvent(
-            invoice_id=invoice.id,
-            event_type="extracted",
-            actor="system",
-            status_label="Needs review" if parsed.unreadable_document else "Extracted",
-            message=event_message,
-            event_metadata={
-                "extraction_run_id": run.id,
-                "model_name": result.model_name,
-                "unreadable_document": parsed.unreadable_document,
-            },
-        )
-    )
-    db.commit()
-    db.refresh(invoice)
-    db.refresh(run)
-
-    extracted_summary = {
-        "vendor_name": parsed.vendor_name.model_dump(),
-        "vendor_address": parsed.vendor_address.model_dump(),
-        "vendor_tax_id": parsed.vendor_tax_id.model_dump(),
-        "invoice_number": parsed.invoice_number.model_dump(),
-        "invoice_date": parsed.invoice_date.model_dump(),
-        "due_date": parsed.due_date.model_dump(),
-        "po_number": parsed.po_number.model_dump(),
-        "currency": parsed.currency.model_dump(),
-        "subtotal": parsed.subtotal.model_dump(),
-        "tax_total": parsed.tax_total.model_dump(),
-        "grand_total": parsed.grand_total.model_dump(),
-        "line_items": [li.model_dump() for li in parsed.line_items],
-    }
-    return invoice, run, extracted_summary
+        return invoice, run, extracted_summary
+    finally:
+        with _IN_FLIGHT_LOCK:
+            _IN_FLIGHT_EXTRACTIONS.discard(invoice_id)
 
 
 def verify_invoice(db: Session, invoice_id: int) -> VerificationReportResponse:
@@ -671,9 +742,21 @@ def record_review_decision(
     reason = payload.reason.strip() if payload.reason and payload.reason.strip() else None
 
     if payload.decision == "approve":
+        if invoice.review_status == "approved":
+            raise ReviewConflictError(
+                "This invoice has already been approved."
+            )
         if invoice.processing_status == "failed":
             raise ReviewConflictError(
                 "Cannot approve an invoice whose processing failed. Re-upload or fix processing first."
+            )
+        if invoice.processing_status == "processing":
+            raise ReviewConflictError(
+                "Cannot approve an invoice while extraction or processing is still running."
+            )
+        if invoice.verification_status == "duplicate":
+            raise ReviewConflictError(
+                "Cannot approve an invoice flagged as a confirmed duplicate. Move it back to needs review first if cleared."
             )
 
         # Ensure deterministic verification checks exist before allowing approval
@@ -753,6 +836,10 @@ def record_review_decision(
         )
 
     elif payload.decision == "reject":
+        if invoice.review_status == "rejected":
+            raise ReviewConflictError(
+                "This invoice has already been rejected."
+            )
         invoice.review_status = "rejected"
         event_type = "rejected"
         status_label = "Rejected"
@@ -794,6 +881,7 @@ def list_invoices(
     *,
     verification_status: str | None = None,
     review_status: str | None = None,
+    processing_status: str | None = None,
     search: str | None = None,
     skip: int = 0,
     limit: int = 50,
@@ -805,6 +893,8 @@ def list_invoices(
         filters.append(Invoice.verification_status == verification_status)
     if review_status:
         filters.append(Invoice.review_status == review_status)
+    if processing_status:
+        filters.append(Invoice.processing_status == processing_status)
     if search and search.strip():
         term = f"%{search.strip().lower()}%"
         filters.append(
@@ -828,6 +918,46 @@ def list_invoices(
 
     total = db.scalar(count_stmt) or 0
     items = list(db.scalars(items_stmt.offset(skip).limit(limit)))
+    return items, total
+
+
+def list_audit_events(
+    db: Session,
+    *,
+    skip: int = 0,
+    limit: int = 100,
+) -> tuple[list[dict[str, Any]], int]:
+    """Return paginated audit events across all invoices, newest first."""
+    total = db.scalar(select(func.count(VerificationEvent.id))) or 0
+    rows = db.execute(
+        select(VerificationEvent, Invoice)
+        .join(Invoice, VerificationEvent.invoice_id == Invoice.id)
+        .order_by(VerificationEvent.created_at.desc(), VerificationEvent.id.desc())
+        .offset(skip)
+        .limit(limit)
+    ).all()
+
+    items: list[dict[str, Any]] = []
+    for ev, inv in rows:
+        label = (
+            inv.corrected_invoice_number
+            or inv.extracted_invoice_number
+            or inv.original_filename
+        )
+        items.append(
+            {
+                "id": ev.id,
+                "invoice_id": ev.invoice_id,
+                "event_type": ev.event_type,
+                "actor": ev.actor,
+                "status_label": ev.status_label,
+                "message": ev.message,
+                "event_metadata": ev.event_metadata,
+                "created_at": ev.created_at,
+                "invoice_label": label,
+                "original_filename": inv.original_filename,
+            }
+        )
     return items, total
 
 

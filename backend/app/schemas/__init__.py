@@ -11,6 +11,8 @@ from .verification import (
     VerificationReportResponse,
 )
 from .invoice import (
+    AuditEventItem,
+    AuditEventListResponse,
     ExtractionRunRead,
     HealthResponse,
     InvoiceDetailResponse,
@@ -23,6 +25,8 @@ from .invoice import (
 )
 
 __all__ = [
+    "AuditEventItem",
+    "AuditEventListResponse",
     "HealthResponse",
     "InvoiceLineItemRead",
     "VerificationCheckRead",

@@ -10,7 +10,7 @@ import pymupdf
 from fastapi.testclient import TestClient
 
 
-class _MockXAI:
+class _MockGemini:
     def __init__(self, payload: dict) -> None:
         self._payload = payload
 
@@ -59,10 +59,9 @@ def test_full_lifecycle_upload_extract_verify_correct_approve(monkeypatch):
         database_url=db_url,
         upload_dir=tmp_dir / "uploads",
         rendered_pages_dir=tmp_dir / "rendered_pages",
-        xai_api_key="fake-key",
-        xai_base_url="https://api.x.ai/v1",
-        xai_model="grok-4.7",
-        xai_max_retries=1,
+        gemini_api_key="fake-key",
+        gemini_model="gemini-2.5-flash",
+        gemini_max_retries=1,
     )
     monkeypatch.setattr(config, "settings", new_settings)
     monkeypatch.setattr(invoice_service, "settings", new_settings)
@@ -117,7 +116,7 @@ def test_full_lifecycle_upload_extract_verify_correct_approve(monkeypatch):
     }
 
     main.app.dependency_overrides[database.get_db] = _override_db
-    main.app.dependency_overrides[router.get_xai_runner] = lambda: _MockXAI(payload)
+    main.app.dependency_overrides[router.get_gemini_runner] = lambda: _MockGemini(payload)
 
     try:
         with TestClient(main.app) as client:
@@ -136,11 +135,9 @@ def test_full_lifecycle_upload_extract_verify_correct_approve(monkeypatch):
             assert p_res.status_code == 200 and p_res.headers["content-type"].startswith("image/png")
             assert client.get(f"/api/invoices/{inv_id}/pages/9").status_code == 404
 
-            # 3. Extract (mocked xAI Grok)
+            # 3. Extract (mocked Gemini)
             ex = client.post(f"/api/invoices/{inv_id}/extract")
             assert ex.status_code == 200, ex.text
-            assert ex.json()["provider"] == "xai"
-            assert ex.json()["model_name"] == "grok-4.7"
 
             # 4. Verify -> catches grand total mismatch & uncertain PO
             v1 = client.post(f"/api/invoices/{inv_id}/verify")

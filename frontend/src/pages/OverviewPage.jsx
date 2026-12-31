@@ -9,9 +9,14 @@ import {
   displayEffectiveTotal,
   displayInvoiceNumber,
   displayVendorName,
+  escapeCsvCell,
+  fileTypeLabel,
+  formatFileSize,
   formatMoney,
+  formatPageCount,
   formatShortTime,
-  verificationStatusMeta,
+  getInvoiceDisplayStatus,
+  isStaleProcessing,
 } from '../utils/invoiceDisplay'
 
 export function OverviewPage() {
@@ -54,15 +59,35 @@ export function OverviewPage() {
   const attentionList = useMemo(
     () =>
       invoices
-        .filter((inv) => inv.verification_status === 'needs_review')
+        .filter(
+          (inv) =>
+            inv.verification_status === 'needs_review' ||
+            inv.processing_status === 'failed' ||
+            inv.processing_status === 'uploaded' ||
+            isStaleProcessing(inv),
+        )
         .slice(0, 3),
     [invoices],
   )
 
+  const awaitingBreakdown = useMemo(() => {
+    const parts = []
+    if (counts.failed > 0) parts.push(`${counts.failed} failed`)
+    if (counts.uploadedCount > 0) parts.push(`${counts.uploadedCount} uploaded`)
+    if (counts.processingCount > 0) parts.push(`${counts.processingCount} processing`)
+    if (counts.needsReviewStrict > 0) parts.push(`${counts.needsReviewStrict} needs review`)
+    return parts.length > 0
+      ? parts.join(' · ')
+      : 'Pending extraction, checks, or clerk decision.'
+  }, [counts])
+
+  const attentionCount =
+    counts.needsReviewStrict + counts.failed + counts.uploadedCount + counts.processingCount
+
   const duplicateList = useMemo(
     () =>
       invoices
-        .filter((inv) => inv.verification_status === 'duplicate')
+        .filter((inv) => inv.verification_status === 'duplicate' || inv.duplicate_of_id !== null)
         .slice(0, 3),
     [invoices],
   )
@@ -75,15 +100,27 @@ export function OverviewPage() {
       window.setTimeout(() => setExportNotice(''), 3000)
       return
     }
-    const header = ['DB ID', 'Invoice Number', 'Vendor', 'PO Reference', 'Amount', 'Verification Status', 'Review Status']
+    const header = [
+      'DB ID',
+      'Invoice Number',
+      'Vendor',
+      'PO Reference',
+      'Currency',
+      'Amount',
+      'Processing Status',
+      'Verification Status',
+      'Review Status',
+    ]
     const rows = invoices.map((inv) => [
-      inv.id,
-      `"${displayInvoiceNumber(inv)}"`,
-      `"${displayVendorName(inv)}"`,
-      `"${displayEffectivePo(inv)}"`,
-      displayEffectiveTotal(inv) ?? '',
-      `"${inv.verification_status}"`,
-      `"${inv.review_status}"`,
+      escapeCsvCell(inv.id),
+      escapeCsvCell(displayInvoiceNumber(inv)),
+      escapeCsvCell(displayVendorName(inv)),
+      escapeCsvCell(displayEffectivePo(inv)),
+      escapeCsvCell(displayEffectiveCurrency(inv)),
+      escapeCsvCell(displayEffectiveTotal(inv) ?? ''),
+      escapeCsvCell(inv.processing_status),
+      escapeCsvCell(inv.verification_status),
+      escapeCsvCell(inv.review_status),
     ])
     const csv = [header.join(','), ...rows.map((r) => r.join(','))].join('\n')
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' })
@@ -91,8 +128,10 @@ export function OverviewPage() {
     const link = document.createElement('a')
     link.href = url
     link.download = 'invoiceguard_records.csv'
+    document.body.appendChild(link)
     link.click()
-    URL.revokeObjectURL(url)
+    link.remove()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
     setExportNotice(`Exported ${invoices.length} invoice${invoices.length === 1 ? '' : 's'} to CSV.`)
     window.setTimeout(() => setExportNotice(''), 3000)
   }
@@ -166,7 +205,11 @@ export function OverviewPage() {
               Total invoices processed
             </h2>
             <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
-              {counts.totalAmount > 0 ? formatMoney(counts.totalAmount, 'USD') : '—'}
+              {counts.hasMixedCurrencies
+                ? 'Mixed currencies'
+                : counts.totalAmount > 0
+                  ? formatMoney(counts.totalAmount, counts.totalCurrency)
+                  : '—'}
             </span>
           </div>
           <p className="font-display text-display-lg text-light-on-surface tabular-nums">
@@ -190,7 +233,7 @@ export function OverviewPage() {
             {backendOnline === false ? '—' : counts.awaitingReview}
           </p>
           <p className="font-body text-label-sm text-light-on-surface-variant">
-            Pending extraction, checks, or clerk decision.
+            {awaitingBreakdown}
           </p>
         </article>
 
@@ -200,7 +243,11 @@ export function OverviewPage() {
               Potential duplicates
             </h2>
             <span className="font-label text-label-sm text-light-error tabular-nums">
-              {counts.duplicateAmount > 0 ? formatMoney(counts.duplicateAmount, 'USD') : '—'}
+              {counts.hasMixedDuplicateCurrencies
+                ? 'Mixed currencies'
+                : counts.duplicateAmount > 0
+                  ? formatMoney(counts.duplicateAmount, counts.duplicateCurrency)
+                  : '—'}
             </span>
           </div>
           <p className="font-display text-display-lg text-light-on-surface tabular-nums">
@@ -224,7 +271,9 @@ export function OverviewPage() {
             {backendOnline === false ? '—' : counts.verified}
           </p>
           <p className="font-body text-label-sm text-light-on-surface-variant">
-            Passed all deterministic verification checks.
+            {counts.verified === 0 && counts.failed > 0
+              ? `No invoices verified yet (${counts.failed} failed extraction).`
+              : 'Passed all deterministic verification checks.'}
           </p>
         </article>
       </section>
@@ -360,15 +409,7 @@ export function OverviewPage() {
                 ) : (
                   visibleInvoices.map((inv) => {
                     const action = getRowAction(inv)
-                    const vMeta = verificationStatusMeta(inv.verification_status)
-                    const detailText =
-                      inv.processing_status === 'uploaded'
-                        ? 'Uploaded — ready for Gemini extraction.'
-                        : inv.processing_status === 'failed'
-                          ? 'Processing or extraction failed.'
-                          : inv.duplicate_of_id
-                            ? `Linked to invoice #${inv.duplicate_of_id}.`
-                            : `Review: ${inv.review_status.replaceAll('_', ' ')}`
+                    const statusMeta = getInvoiceDisplayStatus(inv)
 
                     return (
                       <tr
@@ -383,8 +424,9 @@ export function OverviewPage() {
                           <div className="font-label text-label-lg text-light-on-surface">
                             {displayVendorName(inv)}
                           </div>
-                          <div className="font-body text-label-sm text-light-on-surface-variant">
-                            {inv.original_filename}
+                          <div className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
+                            {inv.original_filename} · {fileTypeLabel(inv.mime_type, inv.original_filename)} ·{' '}
+                            {formatFileSize(inv.file_size_bytes)} · {formatPageCount(inv.page_count)}
                           </div>
                         </td>
                         <td className="px-gutter-md py-gutter-sm font-body text-body-md text-light-on-surface-variant tabular-nums whitespace-nowrap">
@@ -394,7 +436,11 @@ export function OverviewPage() {
                           {formatMoney(displayEffectiveTotal(inv), displayEffectiveCurrency(inv))}
                         </td>
                         <td className="px-gutter-md py-gutter-sm">
-                          <StatusMarker tone={vMeta.tone} label={vMeta.label} detail={detailText} />
+                          <StatusMarker
+                            tone={statusMeta.tone}
+                            label={statusMeta.label}
+                            detail={statusMeta.detail}
+                          />
                         </td>
                         <td
                           className="px-gutter-md py-gutter-sm text-right"
@@ -429,7 +475,7 @@ export function OverviewPage() {
                 Invoices requiring attention
               </h2>
               <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
-                {counts.needsReviewStrict}
+                {attentionCount}
               </span>
             </header>
             {attentionList.length === 0 ? (
@@ -438,25 +484,35 @@ export function OverviewPage() {
               </p>
             ) : (
               <ul className="flex flex-col divide-y divide-light-outline-variant">
-                {attentionList.map((inv) => (
-                  <li key={inv.id} className="py-gutter-sm">
-                    <Link to={`/invoices/${inv.id}/review`} className="block">
-                      <div className="border-l-2 border-warning pl-gutter-sm flex flex-col gap-gutter-xs">
-                        <div className="flex items-center justify-between gap-gutter-sm">
-                          <span className="font-label text-label-sm text-warning">
-                            Needs review
-                          </span>
-                          <span className="font-body text-label-sm text-light-on-surface tabular-nums">
-                            {displayInvoiceNumber(inv)}
-                          </span>
+                {attentionList.map((inv) => {
+                  const statusMeta = getInvoiceDisplayStatus(inv)
+                  const accentClass =
+                    statusMeta.tone === 'error'
+                      ? 'border-light-error text-light-error'
+                      : statusMeta.tone === 'warning'
+                        ? 'border-warning text-warning'
+                        : 'border-light-outline text-light-on-surface-variant'
+                  const [borderClass, textClass] = accentClass.split(' ')
+                  return (
+                    <li key={inv.id} className="py-gutter-sm">
+                      <Link to={`/invoices/${inv.id}/review`} className="block">
+                        <div className={`border-l-2 ${borderClass} pl-gutter-sm flex flex-col gap-gutter-xs`}>
+                          <div className="flex items-center justify-between gap-gutter-sm">
+                            <span className={`font-label text-label-sm ${textClass}`}>
+                              {statusMeta.label}
+                            </span>
+                            <span className="font-body text-label-sm text-light-on-surface tabular-nums">
+                              {displayInvoiceNumber(inv)}
+                            </span>
+                          </div>
+                          <p className="font-body text-body-md text-light-on-surface-variant truncate">
+                            {displayVendorName(inv)}
+                          </p>
                         </div>
-                        <p className="font-body text-body-md text-light-on-surface-variant">
-                          {displayVendorName(inv)}
-                        </p>
-                      </div>
-                    </Link>
-                  </li>
-                ))}
+                      </Link>
+                    </li>
+                  )
+                })}
               </ul>
             )}
           </div>
@@ -491,7 +547,7 @@ export function OverviewPage() {
                     </span>
                     <div className="min-w-0">
                       <p className="font-body text-body-md text-light-on-surface truncate">
-                        {displayInvoiceNumber(inv)} · {inv.processing_status}
+                        {displayInvoiceNumber(inv)} · {getInvoiceDisplayStatus(inv).label}
                       </p>
                       <p className="font-body text-label-sm text-light-on-surface-variant truncate">
                         {displayVendorName(inv)}

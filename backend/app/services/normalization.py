@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import re
 from decimal import Decimal, InvalidOperation
 
@@ -62,11 +63,11 @@ def parse_decimal_amount(value: object) -> Decimal | None:
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, Decimal):
-        return value
+        return value if value.is_finite() else None
     if isinstance(value, int):
         return Decimal(value)
     if isinstance(value, float):
-        return Decimal(str(value))
+        return Decimal(str(value)) if math.isfinite(value) else None
 
     raw = str(value).strip()
     if not raw:
@@ -118,6 +119,12 @@ def normalize_invoice_number(value: str | None) -> str:
     return re.sub(r"[^A-Z0-9]", "", value.upper())
 
 
+_KNOWN_CURRENCIES: set[str] = {
+    "USD", "EUR", "GBP", "INR", "JPY", "KRW", "CAD", "AUD", "CHF", "SGD",
+    "VND", "CLP", "ISK", "CNY", "HKD", "NZD", "ZAR", "MXN", "AED", "SAR", "BRL",
+}
+
+
 def detect_currency_code(value: str | None) -> str | None:
     """Detect ISO currency code from a symbol or code string."""
     if not value:
@@ -131,7 +138,7 @@ def detect_currency_code(value: str | None) -> str | None:
     match = re.search(r"\b([A-Za-z]{3})\b", raw)
     if match:
         candidate = match.group(1).upper()
-        if candidate in {"USD", "EUR", "GBP", "INR", "JPY", "KRW", "CAD", "AUD", "CHF", "SGD", "VND", "CLP"}:
+        if candidate in _KNOWN_CURRENCIES:
             return candidate
     return None
 
@@ -144,7 +151,9 @@ def detect_currency_symbols_in_text(text: str | None) -> set[str]:
     for sym, code in _CURRENCY_SYMBOLS.items():
         if sym in text:
             found.add(code)
-    for code in ("USD", "EUR", "GBP", "INR", "JPY", "KRW", "CAD", "AUD", "CHF", "SGD"):
+    if re.search(r"\bRS\.?\b", text, re.IGNORECASE):
+        found.add("INR")
+    for code in _KNOWN_CURRENCIES:
         if re.search(rf"\b{code}\b", text, re.IGNORECASE):
             found.add(code)
     return found

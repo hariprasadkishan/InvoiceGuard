@@ -1,50 +1,48 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { getInvoice } from '../api/client'
-import { useInvoices } from '../context/InvoiceContext'
+import { listAuditEvents } from '../api/client'
 import { formatDateTime } from '../utils/invoiceDisplay'
 
 export function ActivityPage() {
-  const { invoices, loading: listLoading } = useInvoices()
   const [events, setEvents] = useState([])
-  const [loadingEvents, setLoadingEvents] = useState(false)
+  const [total, setTotal] = useState(0)
+  const [loadingEvents, setLoadingEvents] = useState(true)
   const [error, setError] = useState('')
+
+  const loadEvents = useCallback(async () => {
+    setLoadingEvents(true)
+    setError('')
+    try {
+      const res = await listAuditEvents({ skip: 0, limit: 100 })
+      setEvents(res.items || [])
+      setTotal(res.total ?? (res.items || []).length)
+    } catch (err) {
+      setError(err?.message || 'Unable to load audit activity.')
+    } finally {
+      setLoadingEvents(false)
+    }
+  }, [])
 
   useEffect(() => {
     let active = true
-    async function loadAllEvents() {
-      const subset = invoices.slice(0, 20)
-      if (!subset.length) {
-        setEvents([])
-        return
-      }
-      setLoadingEvents(true)
-      setError('')
-      try {
-        const details = await Promise.all(subset.map((inv) => getInvoice(inv.id)))
+    listAuditEvents({ skip: 0, limit: 100 })
+      .then((res) => {
         if (!active) return
-        const merged = details
-          .flatMap((d) =>
-            (d.verification_events || []).map((ev) => ({
-              ...ev,
-              invoiceId: d.id,
-              invoiceLabel: d.invoice_number || d.original_filename,
-            })),
-          )
-          .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
-        setEvents(merged)
-      } catch (err) {
+        setEvents(res.items || [])
+        setTotal(res.total ?? (res.items || []).length)
+        setError('')
+      })
+      .catch((err) => {
         if (!active) return
         setError(err?.message || 'Unable to load audit activity.')
-      } finally {
+      })
+      .finally(() => {
         if (active) setLoadingEvents(false)
-      }
-    }
-    loadAllEvents()
+      })
     return () => {
       active = false
     }
-  }, [invoices])
+  }, [])
 
   return (
     <>
@@ -57,9 +55,19 @@ export function ActivityPage() {
             Audit log of uploads, extractions, verification runs, edits, and decisions.
           </p>
         </div>
-        <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
-          {events.length} event{events.length === 1 ? '' : 's'}
-        </span>
+        <div className="flex items-center gap-gutter-sm">
+          <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
+            {total} event{total === 1 ? '' : 's'}
+          </span>
+          <button
+            type="button"
+            onClick={loadEvents}
+            disabled={loadingEvents}
+            className="px-gutter-sm py-gutter-xs rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-sm text-light-on-surface hover:bg-light-surface-container disabled:opacity-50"
+          >
+            {loadingEvents ? 'Refreshing…' : 'Refresh'}
+          </button>
+        </div>
       </header>
 
       {error ? (
@@ -75,7 +83,7 @@ export function ActivityPage() {
         aria-label="Audit activity timeline"
         className="rounded-md bg-light-surface-container-highest border border-light-outline-variant p-gutter-lg"
       >
-        {listLoading || loadingEvents ? (
+        {loadingEvents && events.length === 0 ? (
           <p className="font-body text-body-md text-light-on-surface-variant">
             Loading audit history…
           </p>
@@ -87,7 +95,7 @@ export function ActivityPage() {
           <ol className="divide-y divide-light-outline-variant">
             {events.map((ev) => (
               <li
-                key={`${ev.invoiceId}-${ev.id}`}
+                key={ev.id}
                 className="py-gutter-md flex flex-wrap items-start justify-between gap-gutter-md"
               >
                 <div className="flex items-start gap-gutter-md min-w-0">
@@ -96,7 +104,7 @@ export function ActivityPage() {
                   </span>
                   <div className="min-w-0">
                     <p className="font-label text-label-lg text-light-on-surface">
-                      {ev.status_label} · {ev.invoiceLabel} ({ev.actor})
+                      {ev.status_label} · {ev.invoice_label} ({ev.actor})
                     </p>
                     <p className="font-body text-body-md text-light-on-surface-variant">
                       {ev.message}
@@ -104,7 +112,7 @@ export function ActivityPage() {
                   </div>
                 </div>
                 <Link
-                  to={`/invoices/${ev.invoiceId}/report`}
+                  to={`/invoices/${ev.invoice_id}/report`}
                   className="inline-flex items-center px-gutter-sm py-gutter-xs rounded-md bg-light-surface-container border border-light-outline-variant font-label text-label-sm text-light-on-surface hover:bg-light-surface-container-highest whitespace-nowrap"
                 >
                   Inspect report

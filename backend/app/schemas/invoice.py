@@ -90,6 +90,18 @@ class VerificationEventRead(BaseModel):
     created_at: dt.datetime
 
 
+class AuditEventItem(VerificationEventRead):
+    invoice_label: str
+    original_filename: str
+
+
+class AuditEventListResponse(BaseModel):
+    items: list[AuditEventItem]
+    total: int
+    skip: int
+    limit: int
+
+
 class ExtractionRunRead(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -114,10 +126,15 @@ class InvoiceSummaryResponse(BaseModel):
     id: int
     original_filename: str
     file_hash: str
+    mime_type: str | None = None
+    file_size_bytes: int = 0
+    page_count: int = 0
+    has_embedded_text: bool = False
     processing_status: str
     verification_status: str
     review_status: str
     duplicate_of_id: int | None = None
+    error_message: str | None = None
     department: str | None = None
     cost_centre: str | None = None
 
@@ -165,10 +182,6 @@ class InvoiceSummaryResponse(BaseModel):
 
 class InvoiceDetailResponse(InvoiceSummaryResponse):
     stored_path: str | None = None
-    mime_type: str | None = None
-    file_size_bytes: int
-    page_count: int
-    has_embedded_text: bool = False
     embedded_text: str | None = None
     rendered_pages: list[str] = []
 
@@ -186,7 +199,6 @@ class InvoiceDetailResponse(InvoiceSummaryResponse):
     corrected_tax: float | None = None
 
     field_statuses: dict[str, Any]
-    error_message: str | None = None
     extracted_at: dt.datetime | None = None
     verified_at: dt.datetime | None = None
 

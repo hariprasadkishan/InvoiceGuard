@@ -12,9 +12,15 @@ import {
 import { useInvoices } from '../context/InvoiceContext'
 import { StatusMarker } from '../components/StatusMarker'
 import {
+  canRunExtraction,
   displayInvoiceNumber,
   effectiveHeaderValue,
+  fileTypeLabel,
   formatDateTime,
+  formatFileSize,
+  formatPageCount,
+  isStaleProcessing,
+  parseLocalizedNumber,
 } from '../utils/invoiceDisplay'
 
 const FIELD_BADGE_MAP = {
@@ -70,6 +76,23 @@ export function ReviewPage() {
   const [zoom, setZoom] = useState(100)
   const [rotation, setRotation] = useState(0)
   const [pageNum, setPageNum] = useState(1)
+  const [previewError, setPreviewError] = useState(false)
+  const [prevId, setPrevId] = useState(id)
+
+  if (id !== prevId) {
+    setPrevId(id)
+    setInvoice(null)
+    setDraft(null)
+    setLoading(true)
+    setLoadError('')
+    setActionError('')
+    setFeedback('')
+    setBusyAction('')
+    setZoom(100)
+    setRotation(0)
+    setPageNum(1)
+    setPreviewError(false)
+  }
 
   useEffect(() => {
     let active = true
@@ -79,6 +102,7 @@ export function ReviewPage() {
         setInvoice(data)
         setDraft(buildDraftFromInvoice(data))
         setPageNum(1)
+        setPreviewError(false)
         setLoadError('')
       })
       .catch((err) => {
@@ -125,12 +149,7 @@ export function ReviewPage() {
     return { ok, flagged, corrected }
   }, [invoice])
 
-  const parseOptNumber = (raw) => {
-    const cleaned = String(raw ?? '').trim().replace(/[$,₹€£¥\s]/g, '')
-    if (!cleaned) return null
-    const num = Number(cleaned)
-    return Number.isFinite(num) ? num : NaN
-  }
+  const parseOptNumber = (raw) => parseLocalizedNumber(raw)
 
   const buildCorrectionPayload = (reVerify) => {
     const subtotalNum = parseOptNumber(draft.subtotal)
@@ -239,6 +258,14 @@ export function ReviewPage() {
       setFeedback(res.message)
     } catch (err) {
       setActionError(err?.message || 'Gemini extraction failed.')
+      try {
+        const updated = await getInvoice(invoice.id)
+        setInvoice(updated)
+        setDraft(buildDraftFromInvoice(updated))
+      } catch {
+        // Keep existing state if backend is unreachable
+      }
+      await refresh()
     } finally {
       setBusyAction('')
     }
@@ -272,19 +299,23 @@ export function ReviewPage() {
   }
 
   const totalRenderedPages = (invoice.rendered_pages || []).length
-  const isPdf = invoice.mime_type === 'application/pdf'
   const previewSrc =
-    isPdf && totalRenderedPages > 0
+    totalRenderedPages > 0
       ? getInvoicePageUrl(invoice.id, Math.min(pageNum, totalRenderedPages))
       : getInvoiceFileUrl(invoice.id)
+  const isActivelyProcessing =
+    invoice.processing_status === 'processing' && !isStaleProcessing(invoice)
 
   const renderFieldHeader = (htmlId, label, metaKey) => {
     const meta = fieldStatusFor(metaKey)
     const badge = FIELD_BADGE_MAP[meta.status] || FIELD_BADGE_MAP.missing
     const confLabel =
       typeof meta.confidence === 'number' ? ` · ${Math.round(meta.confidence * 100)}%` : ''
+    const hintParts = []
+    if (meta.uncertainty_reason) hintParts.push(meta.uncertainty_reason)
+    if (meta.evidence?.excerpt) hintParts.push(`Page ${meta.evidence.page || 1}: "${meta.evidence.excerpt}"`)
     return (
-      <div className="flex items-center justify-between gap-gutter-xs">
+      <div className="flex items-center justify-between gap-gutter-xs" title={hintParts.join(' · ') || undefined}>
         <label htmlFor={htmlId} className="font-label text-label-sm text-light-on-surface-variant">
           {label}
         </label>
@@ -363,8 +394,9 @@ export function ReviewPage() {
           className="lg:col-span-6 rounded-md bg-light-surface-container-highest border border-light-outline-variant flex flex-col overflow-hidden min-w-0"
         >
           <div className="px-gutter-md py-gutter-sm bg-light-surface-container-low border-b border-light-outline-variant flex items-center justify-between gap-gutter-sm flex-wrap">
-            <span className="font-body text-label-sm text-light-on-surface truncate">
-              {invoice.original_filename}
+            <span className="font-body text-label-sm text-light-on-surface truncate tabular-nums">
+              {invoice.original_filename} · {fileTypeLabel(invoice.mime_type, invoice.original_filename)} ·{' '}
+              {formatFileSize(invoice.file_size_bytes)} · {formatPageCount(invoice.page_count)}
             </span>
 
             <div className="flex items-center gap-gutter-xs">
@@ -435,15 +467,35 @@ export function ReviewPage() {
           </div>
 
           <div className="flex-1 bg-light-surface-container-low p-gutter-md lg:p-gutter-lg flex items-start justify-center overflow-auto min-h-[420px]">
-            <img
-              src={previewSrc}
-              alt={`${invoice.original_filename} page ${pageNum}`}
-              style={{
-                width: `${zoom}%`,
-                transform: `rotate(${rotation}deg)`,
-              }}
-              className="max-w-none bg-light-surface-container-lowest border border-light-outline-variant rounded-sm document-sheet transition-transform duration-state-change ease-state-change origin-top"
-            />
+            {previewError ? (
+              <div className="w-full max-w-md my-auto rounded-md bg-light-surface-container-highest border border-light-outline-variant p-gutter-lg text-center flex flex-col gap-gutter-sm">
+                <p className="font-title text-title-md text-light-on-surface">
+                  Document preview unavailable
+                </p>
+                <p className="font-body text-label-sm text-light-on-surface-variant">
+                  The stored file or rendered page image could not be loaded from the backend.
+                </p>
+                <a
+                  href={getInvoiceFileUrl(invoice.id)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-label text-label-sm text-light-primary hover:underline"
+                >
+                  Open original file
+                </a>
+              </div>
+            ) : (
+              <img
+                src={previewSrc}
+                alt={`${invoice.original_filename} page ${pageNum}`}
+                onError={() => setPreviewError(true)}
+                style={{
+                  width: `${zoom}%`,
+                  transform: `rotate(${rotation}deg)`,
+                }}
+                className="max-w-none bg-light-surface-container-lowest border border-light-outline-variant rounded-sm document-sheet transition-transform duration-state-change ease-state-change origin-top"
+              />
+            )}
           </div>
         </section>
 
@@ -452,10 +504,20 @@ export function ReviewPage() {
           aria-label="Extracted invoice fields"
           className="lg:col-span-6 rounded-md bg-light-surface-container-highest border border-light-outline-variant p-gutter-lg flex flex-col gap-gutter-md min-w-0"
         >
-          {invoice.processing_status === 'uploaded' ? (
-            <div className="border-l-2 border-warning bg-warning-container px-gutter-md py-gutter-sm rounded-sm flex flex-wrap items-center justify-between gap-gutter-sm">
-              <span className="font-body text-label-sm text-on-warning-container">
-                Document uploaded but not extracted yet. Run Gemini extraction to populate fields.
+          {canRunExtraction(invoice) ? (
+            <div
+              className={`border-l-2 px-gutter-md py-gutter-sm rounded-sm flex flex-wrap items-center justify-between gap-gutter-sm ${
+                invoice.processing_status === 'failed'
+                  ? 'border-light-error bg-light-error-container text-light-on-error-container'
+                  : 'border-warning bg-warning-container text-on-warning-container'
+              }`}
+            >
+              <span className="font-body text-label-sm">
+                {invoice.processing_status === 'failed'
+                  ? invoice.error_message || 'Extraction failed. Retry Gemini extraction to populate fields.'
+                  : isStaleProcessing(invoice)
+                    ? 'Previous extraction stalled without finishing. Retry Gemini extraction.'
+                    : 'Document uploaded but not extracted yet. Run Gemini extraction to populate fields.'}
               </span>
               <button
                 type="button"
@@ -463,7 +525,11 @@ export function ReviewPage() {
                 onClick={handleRunExtraction}
                 className="px-gutter-sm py-gutter-xs rounded-md bg-light-primary text-light-on-primary font-label text-label-sm disabled:opacity-50 whitespace-nowrap"
               >
-                {busyAction === 'extract' ? 'Extracting…' : 'Run Gemini extraction'}
+                {busyAction === 'extract'
+                  ? 'Extracting…'
+                  : invoice.processing_status === 'uploaded'
+                    ? 'Run Gemini extraction'
+                    : 'Retry extraction'}
               </button>
             </div>
           ) : null}
@@ -736,7 +802,7 @@ export function ReviewPage() {
         <div className="flex flex-wrap items-center gap-gutter-sm">
           <button
             type="button"
-            disabled={Boolean(busyAction)}
+            disabled={Boolean(busyAction) || isActivelyProcessing}
             onClick={() => handleSaveChanges(true)}
             className="inline-flex items-center px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-lg text-light-on-surface hover:bg-light-surface-container disabled:opacity-50 transition-colors duration-state-change ease-state-change whitespace-nowrap"
           >
@@ -744,7 +810,7 @@ export function ReviewPage() {
           </button>
           <button
             type="button"
-            disabled={Boolean(busyAction)}
+            disabled={Boolean(busyAction) || isActivelyProcessing}
             onClick={handleRunVerification}
             className="inline-flex items-center px-gutter-md py-gutter-sm rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-lg text-light-on-surface hover:bg-light-surface-container disabled:opacity-50 transition-colors duration-state-change ease-state-change whitespace-nowrap"
           >

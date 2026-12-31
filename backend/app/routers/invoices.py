@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from ..config import BACKEND_ROOT, settings
 from ..database import get_db
 from ..schemas import (
+    AuditEventListResponse,
     InvoiceCorrectionRequest,
     InvoiceDetailResponse,
     InvoiceExtractionResponse,
@@ -21,7 +22,7 @@ from ..schemas import (
 from ..services import invoice_service
 from ..services.document_processor import DocumentProcessingError
 from ..services.file_validation import FileValidationError
-from ..services.xai_extractor import ExtractionError, XAIRunner
+from ..services.gemini_extractor import ExtractionError, GeminiRunner
 from ..services.invoice_service import ReviewBadRequestError, ReviewConflictError
 
 router = APIRouter(prefix="/api/invoices", tags=["invoices"])
@@ -29,8 +30,8 @@ router = APIRouter(prefix="/api/invoices", tags=["invoices"])
 _CHUNK_SIZE = 1024 * 1024  # 1 MB
 
 
-def get_xai_runner() -> XAIRunner | None:
-    """Dependency hook allowing tests to inject a mock xAI Grok runner."""
+def get_gemini_runner() -> GeminiRunner | None:
+    """Dependency hook allowing tests to inject a mock Gemini runner."""
     return None
 
 
@@ -101,9 +102,9 @@ async def upload_invoice(
 def extract_invoice(
     invoice_id: int,
     db: Session = Depends(get_db),
-    runner: XAIRunner | None = Depends(get_xai_runner),
+    runner: GeminiRunner | None = Depends(get_gemini_runner),
 ) -> InvoiceExtractionResponse:
-    """Run xAI Grok structured extraction on an uploaded invoice."""
+    """Run Gemini AI structured extraction on an uploaded invoice."""
     try:
         invoice, run, extracted_summary = invoice_service.run_invoice_extraction(
             db,
@@ -113,6 +114,11 @@ def extract_invoice(
     except LookupError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except ReviewConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
     except ExtractionError as exc:
@@ -192,15 +198,30 @@ def submit_review_decision(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
 
+@router.get("/events", response_model=AuditEventListResponse)
+def list_events(
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> AuditEventListResponse:
+    """Return paginated audit events across all invoices, newest first."""
+    items, total = invoice_service.list_audit_events(db, skip=skip, limit=limit)
+    return AuditEventListResponse(items=items, total=total, skip=skip, limit=limit)
+
+
 @router.get("", response_model=InvoiceListResponse)
 def list_invoices(
     verification_status: str | None = Query(
         default=None,
-        description="Filter by verification status (pending, verified, needs_review, duplicate).",
+        description="Filter by verification status (pending, verified, needs_review, duplicate, failed).",
     ),
     review_status: str | None = Query(
         default=None,
         description="Filter by review status (pending_review, approved, held, auto_verified, rejected).",
+    ),
+    processing_status: str | None = Query(
+        default=None,
+        description="Filter by processing status (uploaded, processing, completed, failed).",
     ),
     search: str | None = Query(
         default=None,
@@ -215,6 +236,7 @@ def list_invoices(
         db,
         verification_status=verification_status,
         review_status=review_status,
+        processing_status=processing_status,
         search=search,
         skip=skip,
         limit=limit,

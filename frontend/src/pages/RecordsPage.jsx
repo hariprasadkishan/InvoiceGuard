@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
 import { ChevronDown, Search } from 'lucide-react'
 import { listInvoices } from '../api/client'
 import { StatusMarker } from '../components/StatusMarker'
@@ -9,10 +9,12 @@ import {
   displayEffectiveTotal,
   displayInvoiceNumber,
   displayVendorName,
+  fileTypeLabel,
+  formatFileSize,
   formatMoney,
   formatShortDate,
+  getInvoiceDisplayStatus,
   reviewStatusMeta,
-  verificationStatusMeta,
 } from '../utils/invoiceDisplay'
 
 const PAGE_SIZE = 20
@@ -22,10 +24,19 @@ export function RecordsPage() {
   const [searchParams, setSearchParams] = useSearchParams()
 
   const statusParam = searchParams.get('status') || 'all'
+  const processingParam = searchParams.get('processing') || 'all'
   const [reviewFilter, setReviewFilter] = useState('all')
   const [searchInput, setSearchInput] = useState('')
   const [debouncedSearch, setDebouncedSearch] = useState('')
   const [currentPage, setCurrentPage] = useState(1)
+  const [refreshTick, setRefreshTick] = useState(0)
+  const [prevRouteFilter, setPrevRouteFilter] = useState(`${statusParam}|${processingParam}`)
+
+  const routeFilterKey = `${statusParam}|${processingParam}`
+  if (routeFilterKey !== prevRouteFilter) {
+    setPrevRouteFilter(routeFilterKey)
+    setCurrentPage(1)
+  }
 
   const [rows, setRows] = useState([])
   const [total, setTotal] = useState(0)
@@ -49,6 +60,7 @@ export function RecordsPage() {
         const res = await listInvoices({
           verification_status: statusParam,
           review_status: reviewFilter,
+          processing_status: processingParam,
           search: debouncedSearch,
           skip: (currentPage - 1) * PAGE_SIZE,
           limit: PAGE_SIZE,
@@ -67,15 +79,29 @@ export function RecordsPage() {
     return () => {
       active = false
     }
-  }, [statusParam, reviewFilter, debouncedSearch, currentPage])
+  }, [statusParam, processingParam, reviewFilter, debouncedSearch, currentPage, refreshTick])
 
-  const updateStatusFilter = (nextStatus) => {
+  const updateQueryParam = (key, nextValue) => {
     setCurrentPage(1)
     const next = new URLSearchParams(searchParams)
-    if (nextStatus === 'all') next.delete('status')
-    else next.set('status', nextStatus)
+    if (nextValue === 'all') next.delete(key)
+    else next.set(key, nextValue)
     setSearchParams(next, { replace: true })
   }
+
+  const clearFilters = () => {
+    setReviewFilter('all')
+    setSearchInput('')
+    setDebouncedSearch('')
+    setCurrentPage(1)
+    setSearchParams(new URLSearchParams(), { replace: true })
+  }
+
+  const hasActiveFilters =
+    statusParam !== 'all' ||
+    processingParam !== 'all' ||
+    reviewFilter !== 'all' ||
+    debouncedSearch.trim() !== ''
 
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
   const startIdx = total === 0 ? 0 : (currentPage - 1) * PAGE_SIZE + 1
@@ -88,7 +114,9 @@ export function RecordsPage() {
         ? 'Verified records'
         : statusParam === 'needs_review'
           ? 'Review queue'
-          : 'Invoice records'
+          : processingParam === 'failed'
+            ? 'Failed documents'
+            : 'Invoice records'
 
   return (
     <>
@@ -102,9 +130,19 @@ export function RecordsPage() {
           </p>
         </div>
 
-        <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
-          {total} matching record{total === 1 ? '' : 's'}
-        </span>
+        <div className="flex items-center gap-gutter-sm">
+          <span className="font-body text-label-sm text-light-on-surface-variant tabular-nums">
+            {total} matching record{total === 1 ? '' : 's'}
+          </span>
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => setRefreshTick((t) => t + 1)}
+            className="px-gutter-sm py-gutter-xs rounded-md bg-light-surface-container-highest border border-light-outline-variant font-label text-label-sm text-light-on-surface hover:bg-light-surface-container disabled:opacity-50"
+          >
+            {loading ? 'Refreshing…' : 'Refresh'}
+          </button>
+        </div>
       </header>
 
       <section
@@ -124,6 +162,29 @@ export function RecordsPage() {
             aria-label="Search invoice number, vendor, or filename"
             placeholder="Search invoice number, vendor, or PO..."
             className="w-full bg-transparent border-0 p-0 font-body text-body-md text-light-on-surface placeholder:text-light-on-surface-variant"
+          />
+        </div>
+
+        <div className="relative">
+          <label htmlFor="processing-filter" className="sr-only">
+            Processing status
+          </label>
+          <select
+            id="processing-filter"
+            value={processingParam}
+            onChange={(e) => updateQueryParam('processing', e.target.value)}
+            className="appearance-none rounded-md bg-light-surface-container-highest border border-light-outline-variant pl-gutter-sm pr-7 py-gutter-xs font-label text-label-sm text-light-on-surface focus:border-light-primary cursor-pointer"
+          >
+            <option value="all">All processing states</option>
+            <option value="uploaded">Uploaded</option>
+            <option value="processing">Processing</option>
+            <option value="completed">Completed</option>
+            <option value="failed">Failed</option>
+          </select>
+          <ChevronDown
+            className="w-[13px] h-[13px] text-light-on-surface-variant pointer-events-none absolute right-2 top-1/2 -translate-y-1/2"
+            strokeWidth={1.75}
+            aria-hidden="true"
           />
         </div>
 
@@ -160,7 +221,7 @@ export function RecordsPage() {
           <select
             id="status-filter"
             value={statusParam}
-            onChange={(e) => updateStatusFilter(e.target.value)}
+            onChange={(e) => updateQueryParam('status', e.target.value)}
             className="appearance-none rounded-md bg-light-surface-container-highest border border-light-outline-variant pl-gutter-sm pr-7 py-gutter-xs font-label text-label-sm text-light-on-surface focus:border-light-primary cursor-pointer"
           >
             <option value="all">All verification states</option>
@@ -168,7 +229,7 @@ export function RecordsPage() {
             <option value="verified">Verified</option>
             <option value="needs_review">Needs review</option>
             <option value="duplicate">Duplicate</option>
-            <option value="failed">Failed</option>
+            <option value="failed">Failed verification</option>
           </select>
           <ChevronDown
             className="w-[13px] h-[13px] text-light-on-surface-variant pointer-events-none absolute right-2 top-1/2 -translate-y-1/2"
@@ -176,6 +237,16 @@ export function RecordsPage() {
             aria-hidden="true"
           />
         </div>
+
+        {hasActiveFilters ? (
+          <button
+            type="button"
+            onClick={clearFilters}
+            className="font-label text-label-sm text-light-primary hover:underline px-gutter-xs whitespace-nowrap"
+          >
+            Clear filters
+          </button>
+        ) : null}
       </section>
 
       {error ? (
@@ -255,23 +326,31 @@ export function RecordsPage() {
                     colSpan={7}
                     className="py-gutter-xl px-gutter-md text-center font-body text-body-md text-light-on-surface-variant"
                   >
-                    No invoice records found.
+                    {hasActiveFilters ? (
+                      <span>
+                        No invoice records match these filters.{' '}
+                        <button
+                          type="button"
+                          onClick={clearFilters}
+                          className="font-label text-light-primary hover:underline"
+                        >
+                          Clear filters
+                        </button>
+                      </span>
+                    ) : (
+                      <span>
+                        No invoice records found.{' '}
+                        <Link to="/upload" className="font-label text-light-primary hover:underline">
+                          Upload an invoice
+                        </Link>
+                      </span>
+                    )}
                   </td>
                 </tr>
               ) : (
                 rows.map((inv) => {
-                  const vMeta = verificationStatusMeta(inv.verification_status)
+                  const statusMeta = getInvoiceDisplayStatus(inv)
                   const rMeta = reviewStatusMeta(inv.review_status)
-                  const subNote =
-                    inv.processing_status === 'uploaded'
-                      ? 'Uploaded — extract to inspect'
-                      : inv.processing_status === 'failed'
-                        ? 'Processing failed'
-                        : inv.duplicate_of_id
-                          ? `Matches invoice #${inv.duplicate_of_id}`
-                          : inv.was_edited
-                            ? 'Contains human corrections'
-                            : inv.processing_status
 
                   return (
                     <tr
@@ -282,8 +361,12 @@ export function RecordsPage() {
                       <td className="py-gutter-md pl-gutter-md pr-gutter-sm font-body text-body-md text-light-on-surface tabular-nums whitespace-nowrap">
                         {displayInvoiceNumber(inv)}
                       </td>
-                      <td className="py-gutter-md px-gutter-sm font-body text-body-md text-light-on-surface whitespace-nowrap">
-                        {displayVendorName(inv)}
+                      <td className="py-gutter-md px-gutter-sm font-body text-body-md text-light-on-surface">
+                        <div className="whitespace-nowrap">{displayVendorName(inv)}</div>
+                        <div className="font-body text-label-sm text-light-on-surface-variant tabular-nums whitespace-nowrap">
+                          {fileTypeLabel(inv.mime_type, inv.original_filename)} ·{' '}
+                          {formatFileSize(inv.file_size_bytes)}
+                        </div>
                       </td>
                       <td className="py-gutter-md px-gutter-sm font-body text-body-md text-light-on-surface-variant tabular-nums whitespace-nowrap">
                         {displayEffectiveDate(inv)}
@@ -296,10 +379,10 @@ export function RecordsPage() {
                       </td>
                       <td className="py-gutter-md px-gutter-sm">
                         <StatusMarker
-                          tone={inv.processing_status === 'failed' ? 'error' : vMeta.tone}
-                          label={vMeta.label}
-                          detail={subNote}
-                          className="text-label-sm [&>span:last-child]:text-label-sm [&>span:last-child]:whitespace-nowrap"
+                          tone={statusMeta.tone}
+                          label={statusMeta.label}
+                          detail={inv.was_edited ? 'Contains human corrections' : statusMeta.detail}
+                          className="text-label-sm [&>span:last-child]:text-label-sm [&>span:last-child]:max-w-[260px] [&>span:last-child]:truncate"
                         />
                       </td>
                       <td

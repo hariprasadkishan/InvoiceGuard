@@ -13,7 +13,16 @@ load_dotenv(BACKEND_ROOT / ".env")
 
 def _parse_origins(raw: str) -> list[str]:
     origins = [item.strip() for item in raw.split(",") if item.strip()]
-    return origins or ["http://localhost:5173"]
+    return origins or ["http://localhost:5173", "http://127.0.0.1:5173"]
+
+
+def _parse_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.getenv(name, str(default)).strip()
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, val)
 
 
 def _resolve_dir(raw: str) -> Path:
@@ -45,7 +54,7 @@ class Settings:
     )
     cors_origins: list[str] = field(
         default_factory=lambda: _parse_origins(
-            os.getenv("CORS_ORIGINS", "http://localhost:5173")
+            os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
         )
     )
     upload_dir: Path = field(
@@ -56,25 +65,22 @@ class Settings:
             os.getenv("RENDERED_PAGES_DIR", "./data/rendered_pages")
         )
     )
-    max_upload_mb: int = field(default_factory=lambda: int(os.getenv("MAX_UPLOAD_MB", "20")))
-    max_pdf_pages: int = field(default_factory=lambda: int(os.getenv("MAX_PDF_PAGES", "15")))
-    pdf_render_dpi: int = field(default_factory=lambda: int(os.getenv("PDF_RENDER_DPI", "150")))
-    # xAI Grok API configuration (never exposed in responses or logs)
-    xai_api_key: str = field(
-        default_factory=lambda: os.getenv("XAI_API_KEY", "").strip(),
+    max_upload_mb: int = field(default_factory=lambda: _parse_int("MAX_UPLOAD_MB", 20, minimum=1))
+    max_pdf_pages: int = field(default_factory=lambda: _parse_int("MAX_PDF_PAGES", 15, minimum=1))
+    pdf_render_dpi: int = field(default_factory=lambda: _parse_int("PDF_RENDER_DPI", 150, minimum=72))
+    # Google Gemini API configuration (never exposed in responses or logs)
+    gemini_api_key: str = field(
+        default_factory=lambda: os.getenv("GEMINI_API_KEY", "").strip(),
         repr=False,
     )
-    xai_base_url: str = field(
-        default_factory=lambda: os.getenv("XAI_BASE_URL", "https://api.x.ai/v1").strip().rstrip("/")
+    gemini_model: str = field(
+        default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
     )
-    xai_model: str = field(
-        default_factory=lambda: os.getenv("XAI_MODEL", "grok-4.7").strip()
+    gemini_timeout_s: int = field(
+        default_factory=lambda: _parse_int("GEMINI_TIMEOUT_S", 90, minimum=5)
     )
-    xai_timeout_s: int = field(
-        default_factory=lambda: int(os.getenv("XAI_TIMEOUT_S", "90"))
-    )
-    xai_max_retries: int = field(
-        default_factory=lambda: int(os.getenv("XAI_MAX_RETRIES", "3"))
+    gemini_max_retries: int = field(
+        default_factory=lambda: _parse_int("GEMINI_MAX_RETRIES", 3, minimum=1)
     )
 
     @property

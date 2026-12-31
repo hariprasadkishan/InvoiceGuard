@@ -26,11 +26,16 @@ async function parseErrorResponse(res) {
   return new ApiError(message, { status: res.status, payload })
 }
 
-async function request(path, options = {}) {
+async function request(path, options = {}, { timeoutMs = 0 } = {}) {
+  const controller = timeoutMs > 0 ? new AbortController() : null
+  const timerId =
+    controller !== null ? window.setTimeout(() => controller.abort(), timeoutMs) : null
+
   let res
   try {
     res = await fetch(`${API_BASE}${path}`, {
       ...options,
+      signal: controller ? controller.signal : options.signal,
       headers: {
         ...(options.body && !(options.body instanceof FormData)
           ? { 'Content-Type': 'application/json' }
@@ -38,11 +43,21 @@ async function request(path, options = {}) {
         ...(options.headers || {}),
       },
     })
-  } catch {
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      throw new ApiError(
+        `Request timed out after ${Math.round(timeoutMs / 1000)}s. Check the backend server and retry.`,
+        { status: 504, isNetworkError: true },
+      )
+    }
     throw new ApiError(
       `Backend unavailable at ${API_BASE}. Start the FastAPI server and try again.`,
       { status: 0, isNetworkError: true },
     )
+  } finally {
+    if (timerId !== null) {
+      window.clearTimeout(timerId)
+    }
   }
 
   if (!res.ok) {
@@ -56,7 +71,7 @@ export function getApiBaseUrl() {
 }
 
 export function checkHealth() {
-  return request('/api/health')
+  return request('/api/health', {}, { timeoutMs: 15000 })
 }
 
 export function listInvoices(params = {}) {
@@ -66,6 +81,9 @@ export function listInvoices(params = {}) {
   }
   if (params.review_status && params.review_status !== 'all') {
     qs.set('review_status', params.review_status)
+  }
+  if (params.processing_status && params.processing_status !== 'all') {
+    qs.set('processing_status', params.processing_status)
   }
   if (params.search && params.search.trim()) {
     qs.set('search', params.search.trim())
@@ -80,19 +98,45 @@ export function listInvoices(params = {}) {
   return request(`/api/invoices${query ? `?${query}` : ''}`)
 }
 
+export function listAuditEvents(params = {}) {
+  const qs = new URLSearchParams()
+  if (typeof params.skip === 'number') {
+    qs.set('skip', String(params.skip))
+  }
+  if (typeof params.limit === 'number') {
+    qs.set('limit', String(params.limit))
+  }
+  const query = qs.toString()
+  return request(`/api/invoices/events${query ? `?${query}` : ''}`)
+}
+
 export function getInvoice(invoiceId) {
   return request(`/api/invoices/${invoiceId}`)
 }
 
-export function uploadInvoice(file, { onProgress } = {}) {
+export function uploadInvoice(file, { onProgress, timeoutMs = 90000 } = {}) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('POST', `${API_BASE}/api/invoices/upload`)
+    xhr.timeout = timeoutMs
 
     xhr.upload.onprogress = (evt) => {
       if (evt.lengthComputable && typeof onProgress === 'function') {
         onProgress(Math.round((evt.loaded / evt.total) * 100))
       }
+    }
+
+    xhr.ontimeout = () => {
+      reject(
+        new ApiError(
+          `Upload timed out after ${Math.round(timeoutMs / 1000)}s. Please check the backend server and retry.`,
+          { status: 504, isNetworkError: true },
+        ),
+      )
+    }
+
+    xhr.onabort = () => {
+      reject(new ApiError('Upload was cancelled.', { status: 0, isNetworkError: true }))
     }
 
     xhr.onerror = () => {
@@ -129,7 +173,7 @@ export function uploadInvoice(file, { onProgress } = {}) {
 }
 
 export function extractInvoice(invoiceId) {
-  return request(`/api/invoices/${invoiceId}/extract`, { method: 'POST' })
+  return request(`/api/invoices/${invoiceId}/extract`, { method: 'POST' }, { timeoutMs: 120000 })
 }
 
 export function verifyInvoice(invoiceId) {

@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -133,7 +135,18 @@ def save_hashed_file(
         raise FileValidationError("Invalid storage path.", status_code=400)
 
     if not target.exists():
-        tmp = target.with_suffix(f"{canonical_ext}.tmp")
-        tmp.write_bytes(data)
-        tmp.replace(target)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(upload_dir),
+            prefix=f".{sha256_hash}.",
+            suffix=f"{canonical_ext}.tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            tmp_path.replace(target)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
     return target

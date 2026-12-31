@@ -39,7 +39,7 @@ export function AppShell({ children }) {
   const activeKey = useMemo(() => {
     if (pathname === '/') return 'overview'
     if (pathname === '/upload') return 'upload'
-    if (isReviewOrReport) return 'needs-review'
+    if (isReviewOrReport) return 'records'
     if (pathname === '/invoices') {
       const params = new URLSearchParams(search)
       const st = params.get('status')
@@ -249,8 +249,10 @@ export function AppShell({ children }) {
           </span>
           <button
             type="button"
+            disabled
             aria-label="Add cost centre"
-            className="w-6 h-6 rounded-sm text-dark-on-surface-variant hover:bg-rail-active hover:text-on-rail-surface flex items-center justify-center transition-colors duration-state-change ease-state-change"
+            title="Cost centres are populated automatically from invoice metadata"
+            className="w-6 h-6 rounded-sm text-dark-on-surface-variant/50 cursor-not-allowed flex items-center justify-center"
           >
             <Plus className="w-[14px] h-[14px]" strokeWidth={1.75} aria-hidden="true" />
           </button>

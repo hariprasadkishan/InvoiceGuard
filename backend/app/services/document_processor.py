@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import io
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
 import pymupdf
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 
 class DocumentProcessingError(RuntimeError):
@@ -38,14 +39,17 @@ def process_pdf(
 
     Handles scanned/image-only PDFs gracefully (has_embedded_text=False, embedded_text=None).
     """
+    # Open from memory bytes so PyMuPDF cannot leak an OS file lock on corrupt PDFs (Windows).
     try:
-        doc = pymupdf.open(str(pdf_path))
+        pdf_bytes = pdf_path.read_bytes()
+        doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
     except Exception as exc:
         raise DocumentProcessingError(
             f"Unable to open PDF document: {type(exc).__name__}.",
             status_code=422,
         ) from exc
 
+    out_dir: Path | None = None
     try:
         if doc.needs_pass:
             raise DocumentProcessingError(
@@ -98,8 +102,12 @@ def process_pdf(
             rendered_pages=rendered_paths,
         )
     except DocumentProcessingError:
+        if out_dir is not None:
+            shutil.rmtree(out_dir, ignore_errors=True)
         raise
     except Exception as exc:
+        if out_dir is not None:
+            shutil.rmtree(out_dir, ignore_errors=True)
         raise DocumentProcessingError(
             f"PDF processing failed: {type(exc).__name__}.",
             status_code=422,
@@ -108,14 +116,28 @@ def process_pdf(
         doc.close()
 
 
-def process_image(image_bytes: bytes, expected_mime: str) -> ProcessedDocument:
-    """Verify image integrity and format consistency using Pillow."""
+def process_image(
+    image_bytes: bytes,
+    expected_mime: str,
+    *,
+    file_hash: str | None = None,
+    rendered_pages_dir: Path | None = None,
+    backend_root: Path | None = None,
+) -> ProcessedDocument:
+    """Verify image integrity, format consistency, and normalize EXIF rotation via Pillow.
+
+    When an image carries a non-default EXIF Orientation tag (common on phone camera
+    uploads), an upright PNG copy is saved in rendered_pages_dir while preserving
+    the original uploaded file bytes and SHA-256 hash intact.
+    """
     try:
         with Image.open(io.BytesIO(image_bytes)) as img:
             img.verify()
         with Image.open(io.BytesIO(image_bytes)) as img:
             detected_format = (img.format or "").upper()
             width, height = img.size
+            exif = img.getexif()
+            orientation = int(exif.get(274, 1)) if exif else 1
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise DocumentProcessingError(
             "Image file is corrupted or unreadable.",
@@ -135,9 +157,29 @@ def process_image(image_bytes: bytes, expected_mime: str) -> ProcessedDocument:
             status_code=400,
         )
 
+    rendered_paths: list[str] = []
+    if orientation != 1 and file_hash and rendered_pages_dir is not None:
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as img:
+                upright = ImageOps.exif_transpose(img).convert("RGB")
+                out_dir = (rendered_pages_dir / file_hash).resolve()
+                out_dir.mkdir(parents=True, exist_ok=True)
+                page_file = out_dir / "page_001.png"
+                upright.save(str(page_file), format="PNG")
+            if backend_root is not None:
+                try:
+                    rendered_paths.append(page_file.relative_to(backend_root).as_posix())
+                except ValueError:
+                    rendered_paths.append(page_file.as_posix())
+            else:
+                rendered_paths.append(page_file.as_posix())
+        except Exception:
+            # Keep original image usable even if EXIF transposition fails
+            rendered_paths = []
+
     return ProcessedDocument(
         page_count=1,
         has_embedded_text=False,
         embedded_text=None,
-        rendered_pages=[],
+        rendered_pages=rendered_paths,
     )

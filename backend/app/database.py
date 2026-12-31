@@ -41,9 +41,10 @@ engine: Engine = _create_engine(settings.database_url)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 
 
-def _ensure_invoice_processing_columns() -> None:
+def _ensure_invoice_processing_columns(target_engine: Engine | None = None) -> None:
     """Safely add Milestone 3 & 4 columns to existing SQLite tables."""
-    if not settings.database_url.startswith("sqlite"):
+    eng = target_engine or engine
+    if eng.url.get_backend_name() != "sqlite":
         return
 
     table_migrations = {
@@ -59,7 +60,7 @@ def _ensure_invoice_processing_columns() -> None:
         },
     }
 
-    with engine.begin() as conn:
+    with eng.begin() as conn:
         for table_name, columns in table_migrations.items():
             existing = {
                 row[1]
