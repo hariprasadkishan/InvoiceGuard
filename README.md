@@ -21,10 +21,6 @@ InvoiceGuard is a full-stack invoice verification and human-review web applicati
 - **Frontend (Vercel):** `Coming Soon`
 - **Backend API (Render):** `Coming Soon`
 
-## Demo Video
-
-- **Walkthrough Video:** `[Coming Soon — Add Demo Video Link Here]`
-
 ---
 
 ## Features
@@ -113,16 +109,17 @@ SQLite database and invoice file storage
 
 ```mermaid
 flowchart TD
-    UI["React + Vite + Tailwind CSS Frontend"] --> API["FastAPI Backend"]
-    API --> PREP["File Validation & Preprocessing (PyMuPDF + Pillow)"]
-    PREP --> STORE["Hash-Based File Storage (uploads & rendered_pages)"]
-    API --> AI["Gemini API Extraction (Unverified Printed Values Only)"]
-    AI --> DB[("SQLite Database (extracted_* & extraction_runs)")]
-    API --> VER["Deterministic Python Verification Engine (Decimal Math & Duplicates)"]
-    VER --> DB2[("SQLite Database (verification_checks & verification_events)")]
-    UI --> REV["Human Review & Corrections (corrected_* Only)"]
+    UI["React + Vite + Tailwind Frontend"] --> API["FastAPI Backend"]
+    API --> PREP["File Validation and Preprocessing (PyMuPDF + Pillow)"]
+    PREP --> STORE["Hash-Based File Storage (uploads and rendered pages)"]
+    API --> AI["Gemini AI Extraction (Printed Values Only)"]
+    AI --> DB["SQLite Database (extracted fields and runs)"]
+    API --> VER["Deterministic Python Verification Engine"]
+    VER --> DB
+    UI --> REV["Human Review and Corrections"]
     REV --> VER
-    REV --> DEC["Explicit Human Decision (No Auto-Approval / No Payment)"]
+    REV --> DEC["Explicit Human Decision (No Automatic Payment or Approval)"]
+    DEC --> DB
 ```
 
 ---
@@ -393,5 +390,5 @@ Google Gemini (`google-genai`) is used **solely** for multimodal invoice data ex
 
 ## Author
 
-- **Hari Prasad Kishan** — [@hariprasadkishan](https://github.com/hariprasadkishan)
-- **Repository:** [github.com/hariprasadkishan/InvoiceGuard](https://github.com/hariprasadkishan/InvoiceGuard)
+Hari Prasad L  
+GitHub: [@hariprasadkishan](https://github.com/hariprasadkishan)
